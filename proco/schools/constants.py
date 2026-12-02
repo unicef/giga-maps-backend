@@ -25,6 +25,16 @@ class ColorMapSchema:
     }
     CONNECTIVITY_SPEED_FOR_GOOD_CONNECTIVITY_STATUS = 5 * (10 ** 6)
 
+    # public connectivity label for the School Location CSV download, same mapping as connectivity_status
+    # in the Project-Connect-Service schools_location API
+    CONNECTED = 'connected'
+    NOT_CONNECTED = 'not_connected'
+    CONNECTIVITY_LABEL_BY_STATUS = {
+        GOOD: CONNECTED,
+        MODERATE: CONNECTED,
+        NO: NOT_CONNECTED,
+    }
+
     def get_connectivity_status_by_connectivity_speed(self, speed):
         if connectivity_status := self.STATUS_BY_CONNECTIVITY_SPEED.get(speed):
             return connectivity_status
@@ -33,6 +43,15 @@ class ColorMapSchema:
         else:
             connectivity_status = 'moderate'
         return connectivity_status
+
+    def get_connectivity_label_by_status(self, connectivity_status):
+        """
+        get_connectivity_label_by_status
+            Map School.connectivity_status to the public label used by the School Location API
+        :param connectivity_status: good, moderate, no, unknown or blank
+        :return: connected, not_connected or unknown
+        """
+        return self.CONNECTIVITY_LABEL_BY_STATUS.get(connectivity_status, self.UNKNOWN)
 
     def get_status_by_availability(self, availability):
         return self.STATUS_BY_AVAILABILITY[availability]
