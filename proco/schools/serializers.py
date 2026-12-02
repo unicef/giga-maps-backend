@@ -19,6 +19,7 @@ from proco.core.utils import is_blank_string
 from proco.locations.fields import GeoPointCSVField
 from proco.locations.models import Country, CountryAdminMetadata
 from proco.schools import exceptions as schools_exceptions
+from proco.schools.constants import statuses_schema
 from proco.schools.models import School, FileImport
 from proco.utils import dates as date_utilities
 
@@ -179,6 +180,7 @@ class SchoolStatusSerializer(FlexFieldsModelSerializer):
 class SchoolCSVSerializer(SchoolStatusSerializer, DownloadSerializerMixin):
 
     class Meta(SchoolStatusSerializer.Meta):
+        read_only_fields = fields = SchoolStatusSerializer.Meta.fields + ('connectivity_status',)
 
         report_fields = OrderedDict([
             ('giga_id_school', 'School Giga ID'),
@@ -189,6 +191,7 @@ class SchoolCSVSerializer(SchoolStatusSerializer, DownloadSerializerMixin):
             ('country_iso3_format', {'name': 'Country ISO3 Code', 'is_computed': True}),
             ('country_name', {'name': 'Country Name', 'is_computed': True}),
             ('school_data_source', {'name': 'School Data Source', 'is_computed': True}),
+            ('connectivity', {'name': 'Connectivity', 'is_computed': True}),
         ])
 
     def get_country_name(self, data):
@@ -209,6 +212,9 @@ class SchoolCSVSerializer(SchoolStatusSerializer, DownloadSerializerMixin):
 
     def get_school_data_source(self, data):
         return data.get('last_weekly_status', {}).get('school_data_source')
+
+    def get_connectivity(self, data):
+        return statuses_schema.get_connectivity_label_by_status(data.get('connectivity_status'))
 
     def to_representation(self, data):
         data = super().to_representation(data)

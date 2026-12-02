@@ -1,11 +1,18 @@
+import csv
+import io
+from datetime import timedelta
+
 from django.conf import settings
 from django.core.cache import cache
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import resolve, reverse
 from rest_framework import status
+from rest_framework.test import APIClient
 
+from proco.accounts import models as accounts_models
 from proco.connection_statistics.models import CountryWeeklyStatus
 from proco.connection_statistics.tests.factories import SchoolWeeklyStatusFactory
+from proco.core import utils as core_utilities
 from proco.custom_auth.tests import test_utils as test_utilities
 from proco.locations.tests.factories import Admin1Factory, CountryFactory
 from proco.schools.tests.factories import FileImportFactory, SchoolFactory
@@ -515,3 +522,69 @@ class SchoolsApiTestCase(TestAPIViewSetMixin, TestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+# The read-only test database is not populated from setUpTestData, so keep the export on the default DB
+@override_settings(READ_ONLY_DATABASE_ALLOWED_REQUESTS=[])
+class SchoolLocationDownloadConnectivityTestCase(TestAPIViewSetMixin, TestCase):
+    databases = {'default', settings.READ_ONLY_DB_KEY}
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.country = CountryFactory()
+
+        cls.school_good = SchoolFactory(country=cls.country, name='School A', connectivity_status='good')
+        cls.school_moderate = SchoolFactory(country=cls.country, name='School B', connectivity_status='moderate')
+        cls.school_no = SchoolFactory(country=cls.country, name='School C', connectivity_status='no')
+        cls.school_unknown = SchoolFactory(country=cls.country, name='School D', connectivity_status='unknown')
+        cls.school_blank = SchoolFactory(country=cls.country, name='School E', connectivity_status='')
+
+        for school in [cls.school_good, cls.school_moderate, cls.school_no, cls.school_unknown, cls.school_blank]:
+            school.last_weekly_status = SchoolWeeklyStatusFactory(school=school)
+            school.save()
+
+        cls.admin_user = test_utilities.setup_admin_user_by_role()
+
+        cls.api = accounts_models.API.objects.create(
+            name='School Location',
+            category=accounts_models.API.API_CATEGORY_PUBLIC,
+            download_url='https://testserver' + reverse('schools:download-schools'),
+        )
+        cls.api_key = accounts_models.APIKey.objects.create(
+            user=cls.admin_user,
+            api=cls.api,
+            api_key='test-school-location-key',
+            status=accounts_models.APIKey.APPROVED,
+            valid_to=core_utilities.get_current_datetime_object().date() + timedelta(days=30),
+        )
+
+    def setUp(self):
+        cache.clear()
+        super().setUp()
+
+    def test_download_school_location_csv_has_connectivity_column(self):
+        url, _, _ = schools_url((), {
+            'page': '1',
+            'page_size': '10',
+            'ordering': 'name',
+            'country_id': self.country.id,
+            'expand': 'country,last_weekly_status',
+        }, view_name='download-schools')
+
+        client = APIClient()
+        client.force_authenticate(user=self.admin_user)
+        response = client.get(url, HTTP_API_KEY=self.api_key.api_key, CONTENT_TYPE='text/csv')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Type'], 'text/csv')
+
+        rows = list(csv.DictReader(io.StringIO(response.content.decode('utf-8'))))
+        connectivity_by_school = {row['School Name']: row['Connectivity'] for row in rows}
+
+        self.assertEqual(connectivity_by_school, {
+            'School A': 'connected',
+            'School B': 'connected',
+            'School C': 'not_connected',
+            'School D': 'unknown',
+            'School E': 'unknown',
+        })
