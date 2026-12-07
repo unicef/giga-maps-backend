@@ -1230,6 +1230,91 @@ def check_qos_data_freshness():
         logger.info('Found running Job with "%s" name so skipping current iteration', task_key)
 
 
+def reaggregate_country_late_live_data(country_id, date_school_ids, task_instance):
+    """
+    reaggregate_country_late_live_data
+        Method to re-aggregate the late live data of one country: the school daily rows of the given schools and
+        days, the country daily rows of those days, then the school and country weekly rows of their weeks, and
+        last the cache of the country.
+
+    :param country_id: Country id
+    :param date_school_ids: dict of date to the ids of the schools with late live data on that date
+    :param task_instance: BackgroundTask instance to log the progress
+    :return: None
+    """
+    country = Country.objects.get(id=country_id)
+
+    week_school_ids = defaultdict(set)
+    for date, school_ids in sorted(date_school_ids.items()):
+        aggregate_real_time_data_to_school_daily_status(country, date, school_ids=list(school_ids))
+        aggregate_school_daily_to_country_daily(country, date)
+
+        monday_date = date - timedelta(days=date.weekday())
+        week_school_ids[monday_date].update(school_ids)
+
+        message = 'Re-aggregated {0} on {1} for {2} schools'.format(
+            country.iso3_format, format_date(date, frmt='%Y-%m-%d'), len(school_ids))
+        logger.info(message)
+        task_instance.info(message)
+
+    for monday_date, school_ids in sorted(week_school_ids.items()):
+        weekly_data_available = aggregate_school_daily_status_to_school_weekly_status(
+            country, monday_date, school_ids=list(school_ids))
+        if weekly_data_available:
+            update_country_weekly_status(country, monday_date)
+
+    country.invalidate_country_related_cache()
+
+
+@app.task(soft_time_limit=55 * 60, time_limit=60 * 60)
+def reaggregate_late_live_data(*args, lookback_hours=None):
+    """
+    reaggregate_late_live_data
+        Background task executed once a day to re-aggregate the days that received live measurements after
+        they were already aggregated (late Giga Meter uploads, QoS backfills after a stalled share).
+        Only the schools with late measurements are re-aggregated, daily and weekly, then the country
+        daily and weekly rows of those days and weeks, and the cache of those countries is invalidated.
+
+    :param lookback_hours: Hours of pulled measurements to check, late_live_data_lookback_hours by default
+    """
+    current_datetime = core_utilities.get_current_datetime_object()
+    task_key = 'reaggregate_late_live_data_status_{current_time}'.format(
+        current_time=format_date(current_datetime, frmt='%d%m%Y_%H'),
+    )
+    task_id = current_task.request.id or str(uuid.uuid4())
+    task_instance = background_task_utilities.task_on_start(
+        task_id, task_key, 'Re-aggregate days that received late live data')
+
+    if task_instance:
+        logger.debug('Not found running job for late live data re-aggregation: %s', task_key)
+        school_dates = source_utilities.get_late_live_data_school_dates(current_datetime, lookback_hours)
+
+        country_dates = defaultdict(dict)
+        for (country_id, date), school_ids in school_dates.items():
+            country_dates[country_id][date] = school_ids
+
+        failed_countries = 0
+        for country_id in sorted(country_dates.keys()):
+            try:
+                reaggregate_country_late_live_data(country_id, country_dates[country_id], task_instance)
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception as ex:  # noqa: B902 - one broken country must not stop the others
+                failed_countries += 1
+                message = 'Failed to re-aggregate late live data of country id {0}: {1}'.format(country_id, ex)
+                logger.exception(message)
+                task_instance.info(message)
+
+        message = 'Re-aggregated {0} country days in {1} countries, {2} failed'.format(
+            len(school_dates), len(country_dates) - failed_countries, failed_countries)
+        logger.info(message)
+        task_instance.info(message)
+
+        background_task_utilities.task_on_complete(task_instance)
+    else:
+        logger.info('Found running Job with "%s" name so skipping current iteration', task_key)
+
+
 @app.task(soft_time_limit=1 * 60 * 60, time_limit=1 * 60 * 60)
 def clean_old_live_data():
     current_datetime = core_utilities.get_current_datetime_object()
@@ -1259,8 +1344,12 @@ def clean_old_live_data():
         qos_latest_ids = list(sources_models.QoSData.objects.filter(
             version__isnull=False
         ).order_by('country_id', '-version').distinct('country_id').values_list('id', flat=True))
-        # Delete all entries from QoS Data Table but keep latest version per country
-        sources_models.QoSData.objects.exclude(id__in=qos_latest_ids).delete()
+        # Delete all entries from QoS Data Table but keep latest version per country, and the rows pulled in the
+        # last hours: reaggregate_late_live_data reads them to find the days that received late QoS data
+        qos_pulled_after = current_datetime - timedelta(hours=sources_config.late_live_data_qos_keep_hours)
+        sources_models.QoSData.objects.exclude(id__in=qos_latest_ids).exclude(
+            pulled_at__gt=qos_pulled_after,
+        ).delete()
         task_instance.info('"QoSData" data table completed')
 
         logger.debug('Deleting all the rows from "EntityRealTimeConnectivity" Data Table')
