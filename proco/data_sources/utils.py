@@ -235,6 +235,18 @@ def has_changes_for_review(row, school) -> bool:
     return True
 
 
+def _to_response_timezone(value):
+    """
+    Return the timestamp in response_timezone (UTC).
+
+    Naive values are taken as UTC wall time, as before. Timezone-aware values (UTC or any other
+    offset, e.g. -03:00) are converted, which keeps the same instant.
+    """
+    if getattr(value, 'tzinfo', None) is not None:
+        return pd.Timestamp(value).tz_convert(response_timezone)
+    return value.tz_localize(response_timezone)
+
+
 def parse_row(row):
     row.replace(np.nan, None, inplace=True)
     row.replace(pd.NaT, None, inplace=True)
@@ -247,7 +259,7 @@ def parse_row(row):
     ]:
         value = row.get(timestamp_col_name, None)
         if not core_utilities.is_blank_string(value):
-            row[timestamp_col_name] = value.tz_localize(response_timezone)
+            row[timestamp_col_name] = _to_response_timezone(value)
 
     return row.to_dict()
 
@@ -273,9 +285,9 @@ def parse_row_safe(row):
             row[col] = pd.to_datetime(value, unit="ms", utc=True)
             continue
 
-        # Naive pandas timestamp → localize
-        if hasattr(value, "tz_localize") and value.tzinfo is None:
-            row[col] = value.tz_localize(response_timezone)
+        # pandas timestamp → UTC (naive: localize, aware: convert)
+        if hasattr(value, "tz_localize"):
+            row[col] = _to_response_timezone(value)
 
     return row.to_dict()
 
