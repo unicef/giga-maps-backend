@@ -131,6 +131,13 @@ def finalize_setup(sender, **kwargs):
             'schedule': crontab(hour=8, minute=10),
             'args': (),
         },
+        'proco.data_sources.tasks.reaggregate_late_live_data': {
+            'task': 'proco.data_sources.tasks.reaggregate_late_live_data',
+            # Executes once a day at 4:50 AM, after the 4:00 AM QoS load and before the 5:10 AM cleanup removes the
+            # pulled QoS rows that tell which days received late data
+            'schedule': crontab(hour=4, minute=50),
+            'args': (),
+        },
         'proco.data_sources.tasks.clean_old_live_data': {
             'task': 'proco.data_sources.tasks.clean_old_live_data',
             'schedule': crontab(hour=5, minute=10),

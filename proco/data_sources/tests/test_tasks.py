@@ -1,4 +1,5 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
+from datetime import timezone as dt_timezone
 from unittest import mock
 from unittest.mock import patch
 
@@ -10,7 +11,18 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 from proco.background.models import BackgroundTask
 from proco.connection_statistics.config import app_config as statistics_configs
-from proco.connection_statistics.tests.factories import CountryDailyStatusFactory
+from proco.connection_statistics.models import (
+    CountryDailyStatus,
+    CountryWeeklyStatus,
+    SchoolDailyStatus,
+    SchoolWeeklyStatus,
+)
+from proco.connection_statistics.tests.factories import (
+    CountryDailyStatusFactory,
+    RealTimeConnectivityFactory,
+    SchoolDailyStatusFactory,
+)
+from proco.connection_statistics.utils import aggregate_real_time_data_to_school_daily_status
 from proco.core.utils import get_current_datetime_object
 from proco.data_sources import models as sources_models
 from proco.data_sources import tasks as sources_tasks
@@ -20,6 +32,7 @@ from proco.locations.tests.factories import CountryFactory
 from proco.schools.tests.factories import SchoolFactory
 from proco.taskapp import app as celery_app
 from proco.taskapp import finalize_setup
+from proco.utils.dates import get_week_from_date
 from proco.utils.tests import TestAPIViewSetMixin
 
 
@@ -796,3 +809,254 @@ class CheckQoSDataFreshnessTaskTestCase(TestCase):
         self.assertEqual(entry['task'], 'proco.data_sources.tasks.check_qos_data_freshness')
         self.assertEqual(entry['schedule'].hour, {6})
         self.assertEqual(entry['schedule'].minute, {30})
+
+
+class ReaggregateLateLiveDataTaskTestCase(TestCase):
+    databases = ['default']
+
+    logger_name = 'gigamaps.proco.data_sources.tasks'
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.now = get_current_datetime_object()
+        cls.today = cls.now.date()
+        cls.late_date = cls.today - timedelta(days=3)
+
+        cls.country = CountryFactory(code='XA', iso3_format='XAA')
+        cls.late_school = SchoolFactory(country=cls.country)
+        cls.on_time_school = SchoolFactory(country=cls.country)
+        cls.qos_school = SchoolFactory(country=cls.country)
+
+        meter_source = statistics_configs.DAILY_CHECK_APP_MLAB_SOURCE
+        cls.create_measurement(cls.late_school, meter_source, 12, 10 * 1000)
+        cls.create_measurement(cls.on_time_school, meter_source, 12, 40 * 1000)
+        cls.create_measurement(cls.qos_school, statistics_configs.QOS_SOURCE, 8, 50 * 1000)
+
+        # Daily rows as left by the 00:30 run that closed the late date, before the late measurements arrived
+        cls.on_time_daily = SchoolDailyStatusFactory(
+            school=cls.on_time_school, date=cls.late_date, live_data_source=meter_source,
+            connectivity_speed=1000,
+        )
+        SchoolDailyStatusFactory(
+            school=cls.late_school, date=cls.late_date, live_data_source=meter_source,
+            connectivity_speed=10 * 1000,
+        )
+
+        # Late Giga Meter measurement: stored in RealTimeConnectivity and pulled 2 hours ago
+        late_timestamp = cls.create_measurement(cls.late_school, meter_source, 18, 30 * 1000)
+        sources_models.DailyCheckAppMeasurementData.objects.create(
+            created_at=cls.now - timedelta(hours=3),
+            timestamp=late_timestamp,
+            school_id='external-id',
+            giga_id_school=cls.late_school.giga_id_school,
+            download=30,
+            country_code=cls.country.code,
+            source='DailyCheckApp',
+            pulled_at=cls.now - timedelta(hours=2),
+        )
+
+        # QoS measurement of the late date re-sent by a backfill of the share
+        sources_models.QoSData.objects.create(
+            school=cls.qos_school,
+            country=cls.country,
+            timestamp=datetime.combine(cls.late_date, time(8), tzinfo=dt_timezone.utc),
+            date=cls.late_date,
+            school_id_giga=cls.qos_school.giga_id_school,
+            version=1,
+            pulled_at=cls.now - timedelta(hours=1),
+        )
+
+    @classmethod
+    def create_measurement(cls, school, live_data_source, hour, speed):
+        timestamp = datetime.combine(cls.late_date, time(hour), tzinfo=dt_timezone.utc)
+        RealTimeConnectivityFactory(
+            school=school, created=timestamp, live_data_source=live_data_source, connectivity_speed=speed,
+        )
+        return timestamp
+
+    def setUp(self):
+        BackgroundTask.objects.all().delete()
+        cache.clear()
+        super().setUp()
+
+    def test_late_school_dates_include_meter_and_qos_schools(self):
+        school_dates = source_utilities.get_late_live_data_school_dates(self.now)
+
+        self.assertEqual(school_dates, {
+            (self.country.id, self.late_date): {self.late_school.id, self.qos_school.id},
+        })
+
+    def test_late_school_dates_skip_recent_old_and_already_seen_days(self):
+        school = SchoolFactory(country=self.country)
+        pulled_at = self.now - timedelta(hours=1)
+        too_old_date = self.today - timedelta(days=29)
+        for day in (self.today, self.today - timedelta(days=1), too_old_date):
+            sources_models.DailyCheckAppMeasurementData.objects.create(
+                created_at=pulled_at, timestamp=datetime.combine(day, time(10), tzinfo=dt_timezone.utc),
+                school_id='external-id', giga_id_school=school.giga_id_school, source='DailyCheckApp',
+                pulled_at=pulled_at,
+            )
+        sources_models.DailyCheckAppMeasurementData.objects.create(
+            created_at=self.now - timedelta(days=3), timestamp=datetime.combine(
+                self.late_date, time(10), tzinfo=dt_timezone.utc),
+            school_id='external-id', giga_id_school=school.giga_id_school, source='DailyCheckApp',
+            pulled_at=self.now - timedelta(hours=49),
+        )
+
+        school_dates = source_utilities.get_late_live_data_school_dates(self.now)
+
+        self.assertNotIn(school.id, set().union(*school_dates.values()))
+        oldest_date = self.today - timedelta(days=28)
+        self.assertIn(
+            school.id,
+            set().union(*source_utilities.get_late_live_data_school_dates(self.now, lookback_hours=50).values()),
+        )
+        self.assertTrue(all(oldest_date <= date <= self.today - timedelta(days=2) for _, date in school_dates))
+
+    def test_late_school_dates_match_mlab_schools_by_external_id_in_country(self):
+        mlab_school = SchoolFactory(country=self.country, external_id='mlab-1')
+        SchoolFactory(country=CountryFactory(code='XB', iso3_format='XBB'), external_id='mlab-1')
+        sources_models.DailyCheckAppMeasurementData.objects.create(
+            created_at=self.now - timedelta(hours=1),
+            timestamp=datetime.combine(self.late_date, time(9), tzinfo=dt_timezone.utc),
+            school_id='mlab-1', country_code=self.country.code, source='MLab', pulled_at=self.now - timedelta(hours=1),
+        )
+
+        school_dates = source_utilities.get_late_live_data_school_dates(self.now)
+
+        self.assertEqual(
+            school_dates[(self.country.id, self.late_date)],
+            {self.late_school.id, self.qos_school.id, mlab_school.id},
+        )
+
+    def test_reaggregates_only_schools_with_late_data(self):
+        sources_tasks.reaggregate_late_live_data()
+
+        late_daily = SchoolDailyStatus.objects.get(
+            school=self.late_school, date=self.late_date,
+            live_data_source=statistics_configs.DAILY_CHECK_APP_MLAB_SOURCE,
+        )
+        self.assertEqual(late_daily.connectivity_speed, 20 * 1000)
+
+        qos_daily = SchoolDailyStatus.objects.get(
+            school=self.qos_school, date=self.late_date, live_data_source=statistics_configs.QOS_SOURCE,
+        )
+        self.assertEqual(qos_daily.connectivity_speed, 50 * 1000)
+
+        # The school without late data keeps the value of the last closing run
+        self.on_time_daily.refresh_from_db()
+        self.assertEqual(self.on_time_daily.connectivity_speed, 1000)
+
+        self.assertTrue(CountryDailyStatus.objects.filter(country=self.country, date=self.late_date).exists())
+
+        week_no = get_week_from_date(self.late_date - timedelta(days=self.late_date.weekday()))
+        weekly_school_ids = set(SchoolWeeklyStatus.objects.filter(
+            week=week_no, school__country=self.country,
+        ).values_list('school_id', flat=True))
+        self.assertEqual(weekly_school_ids, {self.late_school.id, self.qos_school.id})
+        self.assertTrue(CountryWeeklyStatus.objects.filter(country=self.country, week=week_no).exists())
+
+    def test_no_late_data_writes_nothing(self):
+        sources_models.DailyCheckAppMeasurementData.objects.all().delete()
+        sources_models.QoSData.objects.all().delete()
+
+        weekly_count = SchoolWeeklyStatus.objects.count()
+        daily_values = list(SchoolDailyStatus.objects.order_by('id').values_list('id', 'connectivity_speed'))
+
+        with self.assertLogs(self.logger_name, level='INFO') as logs:
+            sources_tasks.reaggregate_late_live_data()
+
+        self.assertIn('Re-aggregated 0 country days in 0 countries, 0 failed', [r.getMessage() for r in logs.records])
+        self.assertEqual(SchoolWeeklyStatus.objects.count(), weekly_count)
+        self.assertEqual(
+            list(SchoolDailyStatus.objects.order_by('id').values_list('id', 'connectivity_speed')), daily_values)
+        self.assertFalse(CountryDailyStatus.objects.filter(country=self.country).exists())
+
+    def test_second_run_in_same_hour_is_skipped(self):
+        sources_tasks.reaggregate_late_live_data()
+
+        with self.assertLogs(self.logger_name, level='INFO') as logs:
+            sources_tasks.reaggregate_late_live_data()
+
+        self.assertTrue(any('skipping current iteration' in r.getMessage() for r in logs.records))
+        self.assertEqual(
+            BackgroundTask.objects.filter(name__startswith='reaggregate_late_live_data_status_').count(), 1)
+
+    def test_failed_country_does_not_stop_the_other_countries(self):
+        other_country = CountryFactory(code='XC', iso3_format='XCC')
+        other_school = SchoolFactory(country=other_country)
+        RealTimeConnectivityFactory(
+            school=other_school, created=datetime.combine(self.late_date, time(9), tzinfo=dt_timezone.utc),
+            live_data_source=statistics_configs.QOS_SOURCE, connectivity_speed=70 * 1000,
+        )
+        sources_models.QoSData.objects.create(
+            school=other_school, country=other_country,
+            timestamp=datetime.combine(self.late_date, time(9), tzinfo=dt_timezone.utc), date=self.late_date,
+            school_id_giga=other_school.giga_id_school, version=1, pulled_at=self.now - timedelta(hours=1),
+        )
+        original = sources_tasks.aggregate_school_daily_to_country_daily
+
+        def fail_for_first_country(country, date):
+            if country.id == self.country.id:
+                raise ValueError('broken country')
+            return original(country, date)
+
+        with patch.object(sources_tasks, 'aggregate_school_daily_to_country_daily', fail_for_first_country):
+            with self.assertLogs(self.logger_name, level='INFO') as logs:
+                sources_tasks.reaggregate_late_live_data()
+
+        messages = [r.getMessage() for r in logs.records]
+        self.assertTrue(any('Failed to re-aggregate late live data of country id {0}'.format(self.country.id) in m
+                            for m in messages))
+        self.assertIn('Re-aggregated 2 country days in 1 countries, 1 failed', messages)
+        self.assertEqual(SchoolDailyStatus.objects.get(
+            school=other_school, date=self.late_date).connectivity_speed, 70 * 1000)
+        self.assertTrue(BackgroundTask.objects.filter(
+            name__startswith='reaggregate_late_live_data_status_', status=BackgroundTask.STATUSES.completed).exists())
+
+    def test_soft_deleted_school_with_late_data_is_not_written(self):
+        self.qos_school.delete()
+
+        sources_tasks.reaggregate_late_live_data()
+
+        self.assertFalse(SchoolDailyStatus.objects.filter(
+            school_id=self.qos_school.id, date=self.late_date).exists())
+        self.assertEqual(SchoolDailyStatus.objects.get(
+            school=self.late_school, date=self.late_date,
+            live_data_source=statistics_configs.DAILY_CHECK_APP_MLAB_SOURCE,
+        ).connectivity_speed, 20 * 1000)
+
+    def test_without_school_ids_every_school_of_the_day_is_aggregated(self):
+        aggregate_real_time_data_to_school_daily_status(self.country, self.late_date)
+
+        self.on_time_daily.refresh_from_db()
+        self.assertEqual(self.on_time_daily.connectivity_speed, 40 * 1000)
+
+    def test_cleanup_keeps_qos_rows_pulled_within_the_keep_window(self):
+        old_version = sources_models.QoSData.objects.create(
+            school=self.qos_school, country=self.country,
+            timestamp=datetime.combine(self.late_date, time(5), tzinfo=dt_timezone.utc), date=self.late_date,
+            school_id_giga=self.qos_school.giga_id_school, version=0, pulled_at=self.now - timedelta(hours=25),
+        )
+        recent_old_version = sources_models.QoSData.objects.create(
+            school=self.late_school, country=self.country,
+            timestamp=datetime.combine(self.late_date, time(6), tzinfo=dt_timezone.utc), date=self.late_date,
+            school_id_giga=self.late_school.giga_id_school, version=0, pulled_at=self.now - timedelta(hours=23),
+        )
+        latest_version = sources_models.QoSData.objects.get(version=1)
+
+        sources_tasks.clean_old_live_data()
+
+        remaining_ids = set(sources_models.QoSData.objects.values_list('id', flat=True))
+        self.assertEqual(remaining_ids, {latest_version.id, recent_old_version.id})
+        self.assertNotIn(old_version.id, remaining_ids)
+
+    def test_scheduled_daily_before_live_data_cleanup(self):
+        finalize_setup(sender=celery_app)
+
+        entry = celery_app.conf.beat_schedule['proco.data_sources.tasks.reaggregate_late_live_data']
+        self.assertEqual(entry['task'], 'proco.data_sources.tasks.reaggregate_late_live_data')
+        self.assertEqual(entry['schedule'].hour, {4})
+        self.assertEqual(entry['schedule'].minute, {50})
+        cleanup = celery_app.conf.beat_schedule['proco.data_sources.tasks.clean_old_live_data']
+        self.assertEqual(cleanup['schedule'].hour, {5})

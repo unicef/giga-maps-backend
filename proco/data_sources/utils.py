@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+from collections import defaultdict
 
 from datetime import datetime as dt_class
 from django.utils import timezone
@@ -18,7 +19,7 @@ from delta_sharing.reader import DeltaSharingReader
 from django.conf import settings
 from django.core.cache import cache
 from django.db.models import Avg, Max, Q
-from django.db.models.functions import Lower
+from django.db.models.functions import Lower, TruncDate
 from rest_framework import status
 
 from proco.accounts.models import APIKey
@@ -944,6 +945,86 @@ def get_qos_data_freshness(current_datetime=None):
             ),
         })
     return freshness
+
+
+def get_late_live_data_school_dates(current_datetime=None, lookback_hours=None):
+    """
+    get_late_live_data_school_dates
+        Method to find the schools and days that received live measurements after the day was already aggregated.
+        A measurement is late when it was pulled within the lookback window and its UTC day is older than
+        yesterday: yesterday is aggregated by the 00:30 and 04:00 runs, and today by the intraday runs.
+        Days older than late_live_data_max_age_days are skipped, as RealTimeConnectivity no longer has
+        all their measurements and a re-aggregation would keep only the late ones.
+
+    :param current_datetime: DateTime instance to look back from, now by default
+    :param lookback_hours: Hours of pulled measurements to check, late_live_data_lookback_hours by default
+    :return: dict of {(country_id, date): set of school ids}
+    """
+    if not current_datetime:
+        current_datetime = core_utilities.get_current_datetime_object()
+    if not lookback_hours:
+        lookback_hours = sources_config.late_live_data_lookback_hours
+
+    pulled_after = current_datetime - timedelta(hours=lookback_hours)
+    newest_date = current_datetime.date() - timedelta(days=2)
+    oldest_date = current_datetime.date() - timedelta(days=sources_config.late_live_data_max_age_days)
+
+    school_dates = {}
+
+    def add_school_date(country_id, school_id, date):
+        school_dates.setdefault((country_id, date), set()).add(school_id)
+
+    # QoS: QoSData keeps the measurements pulled since the last clean_old_live_data run (05:10)
+    qos_rows = sources_models.QoSData.objects.filter(
+        pulled_at__gt=pulled_after,
+        school__isnull=False,
+    ).annotate(
+        day=TruncDate('timestamp'),
+    ).filter(
+        day__range=[oldest_date, newest_date],
+    ).order_by().values_list('school__country_id', 'school_id', 'day').distinct()
+
+    for country_id, school_id, date in qos_rows:
+        add_school_date(country_id, school_id, date)
+
+    # Daily Check App and MLab: same school matching as sync_dailycheckapp_realtime_data
+    meter_rows = sources_models.DailyCheckAppMeasurementData.objects.filter(
+        pulled_at__gt=pulled_after,
+    ).annotate(
+        day=TruncDate('timestamp'),
+    ).filter(
+        day__range=[oldest_date, newest_date],
+    ).order_by().values_list('country_code', 'source', 'giga_id_school', 'school_id', 'day').distinct()
+
+    giga_ids = defaultdict(set)
+    external_ids = defaultdict(set)
+    for country_code, source, giga_id_school, external_id, date in meter_rows:
+        if str(source).lower() == 'dailycheckapp':
+            if giga_id_school:
+                giga_ids[giga_id_school].add(date)
+        elif external_id:
+            external_ids[(country_code, external_id)].add(date)
+
+    if giga_ids:
+        for school_id, country_id, giga_id_school in School.objects.filter(
+            giga_id_school__in=list(giga_ids.keys()),
+        ).values_list('id', 'country_id', 'giga_id_school'):
+            for date in giga_ids[giga_id_school]:
+                add_school_date(country_id, school_id, date)
+
+    for country_code in {key[0] for key in external_ids}:
+        country_external_ids = {key[1] for key in external_ids if key[0] == country_code}
+        schools_qs = School.objects.filter(external_id__in=list(country_external_ids))
+        if country_code:
+            country = Country.objects.filter(code=country_code).first()
+            if country:
+                schools_qs = schools_qs.filter(country=country)
+
+        for school_id, country_id, external_id in schools_qs.values_list('id', 'country_id', 'external_id'):
+            for date in external_ids[(country_code, external_id)]:
+                add_school_date(country_id, school_id, date)
+
+    return school_dates
 
 
 def sync_qos_realtime_data(country_id):

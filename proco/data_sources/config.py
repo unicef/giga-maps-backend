@@ -55,5 +55,20 @@ class AppConfig(object):
         """QoS data of a country is stale when its last aggregated QoS day is older than these days."""
         return 2
 
+    @property
+    def late_live_data_lookback_hours(self):
+        """Live measurements pulled within these hours are checked for days that were already aggregated."""
+        return 48
+
+    @property
+    def late_live_data_max_age_days(self):
+        """Oldest day, in days before today, that is re-aggregated. RealTimeConnectivity keeps 30 days."""
+        return 28
+
+    @property
+    def late_live_data_qos_keep_hours(self):
+        """QoS rows pulled within these hours are kept by the cleanup, so the next late data check still sees them."""
+        return 24
+
 
 app_config = AppConfig()
