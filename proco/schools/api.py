@@ -765,6 +765,7 @@ class DownloadSchoolsViewSet(BaseModelViewSet, core_mixins.DownloadAPIDataToCSVM
             'country__iso3_format',
             'last_weekly_status__id',
             'last_weekly_status__school_data_source',
+            'connectivity_status',
         )
 
     def list(self, request, *args, **kwargs):
