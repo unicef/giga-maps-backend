@@ -16,7 +16,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
 from django.core.cache import cache
 from django.db import connection, transaction
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.db.utils import DataError
 from django.utils.dateparse import parse_datetime
 from requests.exceptions import HTTPError
@@ -2325,13 +2325,14 @@ def fetch_entity_giga_meter_ping_data(entity_type_code, country_iso3, logger, la
             raise
 
 
-def fetch_entity_map(giga_ids, entity_type_code='health'):
+def fetch_entity_map(giga_ids, entity_type_code='health', country=None):
     """
     Fetch Entity objects for the given list of giga_ids.
 
     Args:
         giga_ids: List of entity giga IDs.
         entity_type_code: Entity type code to filter by.
+        country: Optional Country; giga_id is only unique per entity type and country.
 
     Returns:
         Dict mapping giga_id -> Entity instance.
@@ -2340,16 +2341,16 @@ def fetch_entity_map(giga_ids, entity_type_code='health'):
     if not giga_ids:
         return entity_map
 
+    entity_qs = Entity.objects.filter(entity_type__code=entity_type_code, deleted__isnull=True)
+    if country is not None:
+        entity_qs = entity_qs.filter(country=country)
+
     chunk_size = 5000
     for i in range(0, len(giga_ids), chunk_size):
         chunk_ids = giga_ids[i:i + chunk_size]
         for entity in (
-            Entity.objects
-                .filter(
-                giga_id__in=chunk_ids,
-                entity_type__code=entity_type_code,
-                deleted__isnull=True,
-            )
+            entity_qs
+                .filter(giga_id__in=chunk_ids)
                 .only('id', 'giga_id')
                 .iterator(chunk_size=1000)
         ):
@@ -2412,16 +2413,12 @@ def aggregate_entity_ping_rows(rows, entity_map):
         latencies = data['latencies']
         avg_latency = sum(latencies) / len(latencies) if latencies else None
 
-        # Determine connectivity: entity is connected if we have at least one measurement
-        is_connected = 1.0 if downloads or uploads or latencies else 0.0
-
         results.append({
             'entity': data['entity'],
             'date': data['date'],
             'connectivity_speed': int(avg_download) if avg_download is not None else None,
             'connectivity_upload_speed': int(avg_upload) if avg_upload is not None else None,
             'connectivity_latency': avg_latency,
-            'is_connected': is_connected,
         })
 
     return results
@@ -2460,10 +2457,8 @@ def bulk_upsert_entity_daily_status(batch):
     to_create = []
     to_update = []
 
-    update_fields = [
-        'connectivity_speed', 'connectivity_upload_speed', 'connectivity_latency',
-        'is_connected_true', 'is_connected_all',
-    ]
+    # is_connected_* come from the ping records (bulk_upsert_entity_ping_status), as for schools.
+    update_fields = ['connectivity_speed', 'connectivity_upload_speed', 'connectivity_latency']
 
     for item in unique_batch:
         key = (item.entity_id, item.date, item.live_data_source)
@@ -2472,8 +2467,6 @@ def bulk_upsert_entity_daily_status(batch):
             existing.connectivity_speed = item.connectivity_speed
             existing.connectivity_upload_speed = item.connectivity_upload_speed
             existing.connectivity_latency = item.connectivity_latency
-            existing.is_connected_true = item.is_connected_true
-            existing.is_connected_all = item.is_connected_all
             to_update.append(existing)
         else:
             to_create.append(item)
@@ -2498,8 +2491,6 @@ def bulk_upsert_entity_daily_status(batch):
                     'connectivity_speed': item.connectivity_speed,
                     'connectivity_upload_speed': item.connectivity_upload_speed,
                     'connectivity_latency': item.connectivity_latency,
-                    'is_connected_true': item.is_connected_true,
-                    'is_connected_all': item.is_connected_all,
                 }
             )
 
@@ -2559,7 +2550,10 @@ def run_entity_ping_aggregation(entity_type_code, task_instance, logger, full_sy
                 try:
                     country_obj_for_watermark = Country.objects.filter(iso3_format=country_iso3).first()
                     if country_obj_for_watermark:
+                        # Only rows with measurements: the ping task writes the same rows (without speeds)
+                        # and must not move this watermark forward.
                         last_daily_date = statistics_models.EntityDailyStatus.objects.filter(
+                            Q(connectivity_speed__isnull=False) | Q(connectivity_upload_speed__isnull=False),
                             entity__country=country_obj_for_watermark,
                             entity__entity_type__code=entity_type_code,
                             live_data_source=statistics_configs.DAILY_CHECK_APP_MLAB_SOURCE,
@@ -2627,8 +2621,6 @@ def run_entity_ping_aggregation(entity_type_code, task_instance, logger, full_sy
                     connectivity_speed=data['connectivity_speed'],
                     connectivity_upload_speed=data['connectivity_upload_speed'],
                     connectivity_latency=data['connectivity_latency'],
-                    is_connected_true=data['is_connected'],
-                    is_connected_all=data['is_connected'],
                 ))
                 unique_dates.add(data['date'])
 
@@ -2812,6 +2804,367 @@ def update_entity_live_data_from_giga_meter(
     except Exception as e:
         logger.error(f"Entity Giga Meter - Error during ping aggregation for {entity_type_code}: {e}")
         task_instance.info(f"Entity Giga Meter - Error: {e}")
+        raise
+
+    finally:
+        background_task_utilities.task_on_complete(task_instance)
+
+
+ENTITY_PING_RECORDS_PAGE_SIZE = 1000
+ENTITY_PING_RECORDS_TIMEOUT_SECONDS = 120
+
+
+def fetch_entity_ping_records(entity_type_code, country_iso3, start_date, end_date, logger):
+    """
+    fetch_entity_ping_records
+        Fetch the daily ping summaries of one country's entities from the Giga Meter API.
+        Entity equivalent of fetch_aggregated_ping_data_from_api in giga_meter/tasks.py.
+        Each record is the summary of one device of one entity for one day.
+
+        Endpoint: {BASE_URL}/ping-aggregation/entity-records
+            ?entity_type={entity_type_code}&country_iso3_code={country_iso3}
+            &from={start_date}&to={end_date}&page={page}&pageSize={page_size}
+
+    :param entity_type_code: Entity type code (e.g. 'health')
+    :param country_iso3: ISO3 country code (e.g. 'KEN')
+    :param start_date: First day to fetch (inclusive)
+    :param end_date: Last day to fetch (inclusive)
+    :param logger: Logger instance
+    :return: Iterator of row dicts
+    """
+    base_url = settings.DATA_SOURCE_CONFIG.get('DAILY_CHECK_APP', {}).get('BASE_URL')
+    if not base_url:
+        logger.warning('Entity Giga Meter pings - DAILY_CHECK_APP BASE_URL not configured. Skipping.')
+        return
+
+    api_endpoint = '{0}/ping-aggregation/entity-records'.format(base_url.rstrip('/'))
+    api_code = settings.DATA_SOURCE_CONFIG['DAILY_CHECK_APP'].get('API_CODE', 'DAILY_CHECK_APP')
+
+    request_config = {
+        'url': api_endpoint,
+        'method': 'GET',
+        'auth_token_required': True,
+    }
+    headers = source_utilities.get_request_headers(request_config, api_code=api_code)
+
+    page = 1
+    while True:
+        params = {
+            'entity_type': entity_type_code,
+            'country_iso3_code': country_iso3,
+            'from': start_date.strftime('%Y-%m-%d'),
+            'to': end_date.strftime('%Y-%m-%d'),
+            'page': page,
+            'pageSize': ENTITY_PING_RECORDS_PAGE_SIZE,
+        }
+        logger.info('Entity Giga Meter pings - Fetching page %s for country %s', page, country_iso3)
+        response = requests.get(
+            api_endpoint, params=params, headers=headers, timeout=ENTITY_PING_RECORDS_TIMEOUT_SECONDS)
+
+        # Meter answers 400 for a country it does not know (no iso3_format in its country table)
+        if response.status_code == status.HTTP_400_BAD_REQUEST and 'Unknown country_iso3_code' in response.text:
+            logger.warning('Entity Giga Meter pings - Country %s unknown to Giga Meter. Skipping.', country_iso3)
+            return
+
+        if response.status_code != status.HTTP_200_OK:
+            logger.error(
+                'Entity Giga Meter pings - Failed to fetch data: %s - %s', response.status_code, response.text)
+            raise HTTPError('API returned {0}'.format(response.status_code))
+
+        json_response = response.json()
+        meta = json_response.get('meta', {})
+
+        if meta.get('aggregationSchedulerStatus') == 'on_going':
+            logger.info('Entity Giga Meter pings - API indicated ongoing aggregation. Will retry.')
+            raise EntityAggregationOngoingException('Aggregation is currently on_going.')
+
+        data = json_response.get('data', [])
+        if not data:
+            break
+
+        for record in data:
+            record_datetime = parse_datetime(record.get('timestamp_date') or '')
+            if not record.get('giga_id') or record_datetime is None:
+                logger.warning('Entity Giga Meter pings - Skipping record without giga_id or date: %s', record)
+                continue
+
+            yield {
+                'timestamp_date__date': record_datetime.date(),
+                'giga_id': record['giga_id'],
+                'avg_uptime': record.get('uptime'),
+                'avg_latency': record.get('unloaded_latency_avg'),
+                'is_connected_true': record.get('is_connected_true'),
+                'is_connected_all': record.get('is_connected_all'),
+            }
+
+        if (page * ENTITY_PING_RECORDS_PAGE_SIZE) >= meta.get('total', 0):
+            break
+
+        page += 1
+
+
+def aggregate_entity_ping_records(rows, entity_map):
+    """
+    aggregate_entity_ping_records
+        Group the device rows by (entity, date) and average them across devices.
+        Same rule as aggregate_ping_rows in giga_meter/tasks.py for schools.
+
+    :param rows: Row dicts from fetch_entity_ping_records
+    :param entity_map: Dict mapping giga_id -> Entity
+    :return: List of dicts, one per entity and date
+    """
+    aggregated = {}
+    for row in rows:
+        entity = entity_map.get(row['giga_id'])
+        if entity is None:
+            continue
+
+        key = (entity.id, row['timestamp_date__date'])
+        if key not in aggregated:
+            aggregated[key] = {
+                'entity': entity,
+                'date': row['timestamp_date__date'],
+                'is_connected_true': [],
+                'is_connected_all': [],
+                'uptimes': [],
+                'latencies': [],
+            }
+
+        values = aggregated[key]
+        values['is_connected_true'].append(float(row.get('is_connected_true') or 0.0))
+        values['is_connected_all'].append(float(row.get('is_connected_all') or 0.0))
+        if row.get('avg_uptime') is not None:
+            values['uptimes'].append(float(row['avg_uptime']))
+        if row.get('avg_latency') is not None:
+            values['latencies'].append(float(row['avg_latency']))
+
+    def mean(numbers):
+        return sum(numbers) / len(numbers) if numbers else None
+
+    return [
+        {
+            'entity': values['entity'],
+            'date': values['date'],
+            'is_connected_true': mean(values['is_connected_true']),
+            'is_connected_all': mean(values['is_connected_all']),
+            'final_uptime': mean(values['uptimes']),
+            'final_latency': mean(values['latencies']),
+        }
+        for values in aggregated.values()
+    ]
+
+
+def bulk_upsert_entity_ping_status(batch):
+    """
+    bulk_upsert_entity_ping_status
+        Create or update the EntityDailyStatus rows with the ping fields only, so the speeds written by
+        bulk_upsert_entity_daily_status are kept. Entity equivalent of bulk_upsert_school_status.
+
+    :param batch: List of EntityDailyStatus instances
+    :return: None
+    """
+    if not batch:
+        return
+
+    unique_batch = list({(item.entity_id, item.date, item.live_data_source): item for item in batch}.values())
+
+    existing_records = {
+        (record.entity_id, record.date, record.live_data_source): record
+        for record in statistics_models.EntityDailyStatus.objects.filter(
+            entity_id__in=[item.entity_id for item in unique_batch],
+            date__in=list({item.date for item in unique_batch}),
+            live_data_source__in=list({item.live_data_source for item in unique_batch}),
+        )
+    }
+
+    update_fields = ['uptime', 'connectivity_latency', 'is_connected_true', 'is_connected_all']
+    to_create = []
+    to_update = []
+
+    for item in unique_batch:
+        existing = existing_records.get((item.entity_id, item.date, item.live_data_source))
+        if existing:
+            for field in update_fields:
+                setattr(existing, field, getattr(item, field))
+            to_update.append(existing)
+        else:
+            to_create.append(item)
+
+    try:
+        with transaction.atomic():
+            if to_update:
+                statistics_models.EntityDailyStatus.objects.bulk_update(to_update, fields=update_fields)
+            if to_create:
+                statistics_models.EntityDailyStatus.objects.bulk_create(to_create)
+    except Exception:  # noqa: B902 - same fallback as bulk_upsert_school_status
+        logger.warning(
+            'Entity Giga Meter pings - Bulk operation failed, falling back to iterative update_or_create.',
+            exc_info=True,
+        )
+        for item in unique_batch:
+            statistics_models.EntityDailyStatus.objects.update_or_create(
+                entity_id=item.entity_id,
+                date=item.date,
+                live_data_source=item.live_data_source,
+                defaults={field: getattr(item, field) for field in update_fields},
+            )
+
+
+def run_entity_ping_records_aggregation(entity_type_code, start_date, end_date, task_instance, logger):
+    """
+    run_entity_ping_records_aggregation
+        Fetch the daily ping summaries country by country, average them per entity and day,
+        and upsert them into EntityDailyStatus. Entity equivalent of run_ping_aggregation.
+
+    :param entity_type_code: Entity type code (e.g. 'health')
+    :param start_date: First day to fetch (inclusive)
+    :param end_date: Last day to fetch (inclusive)
+    :param task_instance: Background task instance for logging
+    :param logger: Logger instance
+    :return: None
+    """
+    logger.info('Entity Giga Meter pings - Aggregating %s ping data from %s to %s',
+                entity_type_code, start_date, end_date)
+    message = 'Entity Giga Meter pings - Aggregating {0} ping data from {1} to {2}'.format(
+        entity_type_code, start_date, end_date)
+    task_instance.info(message)
+
+    countries = Country.objects.filter(
+        entities__entity_type__code=entity_type_code,
+        entities__deleted__isnull=True,
+    ).distinct().only('id', 'iso3_format')
+
+    total_records = 0
+    for country in countries:
+        try:
+            rows = list(fetch_entity_ping_records(
+                entity_type_code, country.iso3_format, start_date, end_date, logger))
+            if not rows:
+                continue
+
+            entity_map = fetch_entity_map(
+                list({row['giga_id'] for row in rows}), entity_type_code, country=country)
+
+            batch = [
+                statistics_models.EntityDailyStatus(
+                    entity=data['entity'],
+                    date=data['date'],
+                    live_data_source=statistics_configs.DAILY_CHECK_APP_MLAB_SOURCE,
+                    is_connected_true=data['is_connected_true'],
+                    is_connected_all=data['is_connected_all'],
+                    uptime=data['final_uptime'],
+                    connectivity_latency=data['final_latency'],
+                )
+                for data in aggregate_entity_ping_records(rows, entity_map)
+            ]
+            bulk_upsert_entity_ping_status(batch)
+            total_records += len(batch)
+
+            logger.info('Entity Giga Meter pings - Country %s: %s rows fetched, %s records upserted',
+                        country.iso3_format, len(rows), len(batch))
+        except EntityAggregationOngoingException:
+            raise
+        except Exception as ex:  # noqa: B902 - one country's failure must not stop the others
+            logger.exception('Entity Giga Meter pings - Error processing country %s', country.iso3_format)
+            message = 'Entity Giga Meter pings - Error for country {0}: {1}'.format(country.iso3_format, ex)
+            task_instance.info(message)
+
+    logger.info('Entity Giga Meter pings - Upserted %s EntityDailyStatus records', total_records)
+    message = 'Entity Giga Meter pings - Upserted {0} EntityDailyStatus records'.format(total_records)
+    task_instance.info(message)
+
+
+@app.task(
+    soft_time_limit=4 * 60 * 60,
+    time_limit=4 * 60 * 60,
+)
+def update_entity_ping_data_from_giga_meter(
+    entity_type_code='health',
+    date_str=None,
+    force_tasks=False,
+    retry_attempt=0,
+):
+    """
+    update_entity_ping_data_from_giga_meter
+        Celery task: fetch the daily ping summaries of the entities from the Giga Meter API for the
+        target day and the day before, and store them in EntityDailyStatus.
+        Entity equivalent of fetch_and_aggregate_ping_data in giga_meter/tasks.py.
+
+        Execution Frequency: 4 times a day, after each Giga Meter aggregation run (taskapp/__init__.py)
+
+    :param entity_type_code: Entity type code (default: 'health')
+    :param date_str: Target day as YYYY-MM-DD (default: today)
+    :param force_tasks: If True, use a unique task key to bypass deduplication
+    :param retry_attempt: Current retry attempt while Giga Meter aggregation is on_going
+    :return: None
+    """
+    if not settings.HEALTH_GIGA_METER_PING_ENABLE_AUTO_SYNC:
+        logger.warning(
+            'Entity Giga Meter ping data sync is disabled. '
+            'To enable, update "HEALTH_GIGA_METER_PING_ENABLE_AUTO_SYNC" to True.',
+        )
+        return
+
+    timestamp_str = format_date(
+        core_utilities.get_current_datetime_object(),
+        frmt='%d%m%Y_%H%M%S' if force_tasks else '%d%m%Y_%H%M',
+    )
+    task_key = 'update_entity_ping_data_from_giga_meter_{0}_{1}'.format(entity_type_code, timestamp_str)
+    task_id = current_task.request.id or str(uuid.uuid4())
+
+    task_instance = background_task_utilities.task_on_start(
+        task_id,
+        task_key,
+        'Entity Giga Meter - Fetch and aggregate {0} ping data'.format(entity_type_code),
+    )
+
+    if not task_instance:
+        logger.info('Found running job with key "%s", skipping.', task_key)
+        return
+
+    if date_str:
+        target_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+    else:
+        target_date = core_utilities.get_current_datetime_object().date()
+
+    try:
+        logger.info('Entity Giga Meter pings - Starting %s ping aggregation for %s (attempt %s/%s)',
+                    entity_type_code, target_date, retry_attempt, ENTITY_GIGA_METER_MAX_RETRIES)
+
+        run_entity_ping_records_aggregation(
+            entity_type_code=entity_type_code,
+            start_date=target_date - timedelta(days=1),
+            end_date=target_date,
+            task_instance=task_instance,
+            logger=logger,
+        )
+
+        task_instance.info('Entity Giga Meter pings - Ping aggregation completed successfully.')
+
+    except EntityAggregationOngoingException:
+        next_attempt = retry_attempt + 1
+        message = 'Entity Giga Meter pings - Aggregation ongoing. Scheduling retry {0}/{1}'.format(
+            next_attempt, ENTITY_GIGA_METER_MAX_RETRIES)
+        task_instance.info(message)
+        if next_attempt > ENTITY_GIGA_METER_MAX_RETRIES:
+            logger.error('Entity Giga Meter pings - Maximum retry attempts reached. Stopping.')
+            task_instance.info('Entity Giga Meter pings - Maximum retries reached. Task will not be rescheduled.')
+            return
+
+        update_entity_ping_data_from_giga_meter.apply_async(
+            kwargs={
+                'entity_type_code': entity_type_code,
+                'date_str': target_date.strftime('%Y-%m-%d'),
+                'force_tasks': force_tasks,
+                'retry_attempt': next_attempt,
+            },
+            countdown=15 * 60,
+        )
+
+    except Exception as ex:  # noqa: B902 - recorded on the background task, then raised again
+        logger.exception('Entity Giga Meter pings - Error during %s ping aggregation', entity_type_code)
+        message = 'Entity Giga Meter pings - Error: {0}'.format(ex)
+        task_instance.info(message)
         raise
 
     finally:

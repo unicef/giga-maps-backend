@@ -211,6 +211,12 @@ def finalize_setup(sender, **kwargs):
             'schedule': crontab(minute=30, hour='10,16,22'),
             'args': (),
         },
+        'proco.data_sources.tasks.update_entity_ping_data_from_giga_meter': {
+            'task': 'proco.data_sources.tasks.update_entity_ping_data_from_giga_meter',
+            # Executes 4 times a day at 9:20 AM, 3:20 PM, 9:20 PM, 11:20 PM, after each Giga Meter aggregation run
+            'schedule': crontab(minute=20, hour='9,15,21,23'),
+            'args': (),
+        },
         'proco.data_sources.tasks.update_entity_qos_data': {
             'task': 'proco.data_sources.tasks.update_entity_qos_data',
             # Executes once a day at 5:00 AM
