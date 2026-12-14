@@ -220,6 +220,22 @@ class EntityPingTasksTestCase(TestCase):
             with self.assertRaises(HTTPError):
                 list(sources_tasks.fetch_entity_ping_records('health', 'ESP', DAY, DAY, sources_tasks.logger))
 
+    def test_task_fails_when_every_country_fails(self, _):
+        unauthorized = FakeResponse(status_code=401, text='Invalid bearer token')
+        with self.assertRaises(HTTPError):
+            self.run_task({'ESP': [unauthorized], 'KEN': [unauthorized]})
+
+        self.assertFalse(EntityDailyStatus.objects.exists())
+        background_task = BackgroundTask.objects.get()
+        self.assertIn('Error: API returned 401', background_task.log)
+        self.assertNotIn('completed successfully', background_task.log)
+
+    def test_task_does_not_fail_when_every_country_is_unknown(self, _):
+        unknown = FakeResponse(status_code=400, text='{"message":"Unknown country_iso3_code"}')
+        self.run_task({'ESP': [unknown], 'KEN': [unknown]})
+
+        self.assertIn('completed successfully', BackgroundTask.objects.get().log)
+
     def test_ongoing_aggregation_schedules_retry(self, _):
         with mock.patch.object(sources_tasks.update_entity_ping_data_from_giga_meter, 'apply_async') as retry:
             self.run_task(self.ongoing_responses())

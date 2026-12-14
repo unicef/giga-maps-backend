@@ -3015,6 +3015,8 @@ def run_entity_ping_records_aggregation(entity_type_code, start_date, end_date, 
     run_entity_ping_records_aggregation
         Fetch the daily ping summaries country by country, average them per entity and day,
         and upsert them into EntityDailyStatus. Entity equivalent of run_ping_aggregation.
+        One country's failure does not stop the others, but if every country fails (e.g. Giga Meter down
+        or invalid API key) the last error is raised, so the task fails as the school one does.
 
     :param entity_type_code: Entity type code (e.g. 'health')
     :param start_date: First day to fetch (inclusive)
@@ -3035,6 +3037,8 @@ def run_entity_ping_records_aggregation(entity_type_code, start_date, end_date, 
     ).distinct().only('id', 'iso3_format')
 
     total_records = 0
+    failed_countries = 0
+    last_error = None
     for country in countries:
         try:
             rows = list(fetch_entity_ping_records(
@@ -3068,10 +3072,15 @@ def run_entity_ping_records_aggregation(entity_type_code, start_date, end_date, 
             logger.exception('Entity Giga Meter pings - Error processing country %s', country.iso3_format)
             message = 'Entity Giga Meter pings - Error for country {0}: {1}'.format(country.iso3_format, ex)
             task_instance.info(message)
+            failed_countries += 1
+            last_error = ex
 
     logger.info('Entity Giga Meter pings - Upserted %s EntityDailyStatus records', total_records)
     message = 'Entity Giga Meter pings - Upserted {0} EntityDailyStatus records'.format(total_records)
     task_instance.info(message)
+
+    if last_error is not None and failed_countries == len(countries):
+        raise last_error
 
 
 @app.task(
