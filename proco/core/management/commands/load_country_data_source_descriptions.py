@@ -7,7 +7,6 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models.functions import Lower
 from django.urls import reverse
-from django.utils import timezone
 
 import requests
 
@@ -186,14 +185,16 @@ def refresh_country_description_cache(country_codes):
 def apply_changes(plan):
     """
     apply_changes
-        Write the planned description changes and refresh the related cache
+        Write the planned description changes and refresh the related cache.
+        Country.modified is left as it is on purpose: the nightly update_school_records and
+        update_entity_records tasks reprocess every school and entity of each country whose modified
+        falls in the last 24 hours, and the descriptions feed none of the fields they compute.
 
     :param plan: DescriptionLoadPlan
     """
-    now = timezone.now()
     with transaction.atomic():
         for country, values in plan.changes:
-            Country.objects.filter(id=country.id).update(modified=now, **values)
+            Country.objects.filter(id=country.id).update(**values)
 
     refresh_country_description_cache([country.code for country, _ in plan.changes])
 

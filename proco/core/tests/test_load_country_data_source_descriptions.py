@@ -1,6 +1,7 @@
 import os
 import shutil
 import tempfile
+from datetime import timedelta
 from io import StringIO
 from unittest import mock
 
@@ -9,12 +10,20 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 
 import requests
 
+from proco.connection_statistics.models import CountryWeeklyStatus
 from proco.core.management.commands import load_country_data_source_descriptions as loader
+from proco.entities.factories import EntityFactory
+from proco.entities.models import Entity, EntityType
 from proco.locations.models import Country
 from proco.locations.tests.factories import CountryFactory
+from proco.schools import utils as schools_utilities
+from proco.schools.models import School
+from proco.schools.tests.factories import SchoolFactory
+from proco.utils import tasks as utils_tasks
 from proco.utils.cache import cache_manager
 
 HEADER = 'code,name,data_source_description,health_data_source_description\n'
@@ -174,3 +183,85 @@ class LoadCountryDataSourceDescriptionsTestCase(TestCase):
         with mock.patch.object(loader.requests, 'get', side_effect=requests.ConnectionError('boom')):
             with self.assertRaises(CommandError):
                 loader.read_csv_text(url='https://example.org/d.csv')
+
+
+@mock.patch.object(loader, 'update_cached_value')
+class LoadCountryDataSourceDescriptionsNightlyTasksTestCase(TestCase):
+    """
+    LoadCountryDataSourceDescriptionsNightlyTasksTestCase
+        update_school_records (01:00) and update_entity_records (01:30) reprocess every school and entity
+        of each country whose Country.modified falls in their window. Loading descriptions must not put
+        countries in that window: the descriptions feed none of the fields those tasks compute.
+    """
+    databases = ['default']
+
+    def setUp(self):
+        cache.clear()
+        super().setUp()
+        self.country = CountryFactory(
+            code='AR', name='Argentina', data_source_description='', health_data_source_description='')
+        self.school = SchoolFactory(country=self.country)
+
+        EntityType.objects.get_or_create(
+            code='health',
+            name='Health Facility',
+            master_data_model='data_sources.HealthEntityMasterIntermediateData',
+            detail_model='entities.HealthEntity',
+            detail_related_name='health_entity',
+        )
+        self.entity, _detail = EntityFactory.create_entity(
+            'health', country=self.country, name='Clinic', giga_id='clinic-ar-1',
+            detail_kwargs={'facility_id_govt': 'govt-ar-1'},
+        )
+
+        # Age everything the nightly tasks select by, after creating it: the Country, School and
+        # CountryWeeklyStatus post_save signals set those timestamps to now.
+        self.old = timezone.now() - timedelta(days=10)
+        Country.objects.filter(id=self.country.id).update(modified=self.old)
+        CountryWeeklyStatus.objects.filter(country_id=self.country.id).update(modified=self.old)
+        School.objects.filter(id=self.school.id).update(modified=self.old)
+        Entity.objects.filter(id=self.entity.id).update(last_modified_at=self.old)
+
+        self.tmp_dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+        super().tearDown()
+
+    def _run_nightly_tasks(self):
+        start_time = timezone.now() - timedelta(hours=1)
+        end_time = timezone.now() + timedelta(hours=1)
+        schools_utilities.update_school_from_country_or_school_weekly_update(
+            start_time=start_time, end_time=end_time)
+        utils_tasks.update_entity_records(start_time=start_time, end_time=end_time)
+
+    def _touched_by_nightly_tasks(self):
+        school_modified = School.objects.get(id=self.school.id).modified
+        entity_modified = Entity.objects.get(id=self.entity.id).last_modified_at
+        return school_modified != self.old, entity_modified != self.old
+
+    def test_country_save_makes_nightly_tasks_reprocess_its_schools_and_entities(self, _):
+        # Control: proves the check below can fail. Country.save() bumps modified, which is what
+        # the admin edit does for one country.
+        Country.objects.get(id=self.country.id).save()
+
+        self._run_nightly_tasks()
+
+        self.assertEqual(self._touched_by_nightly_tasks(), (True, True))
+
+    def test_loading_descriptions_keeps_country_out_of_nightly_reprocessing(self, _):
+        path = os.path.join(self.tmp_dir, 'descriptions.csv')
+        with open(path, 'w', encoding='utf-8') as csv_file:
+            csv_file.write(HEADER + 'AR,,Schools of {country},Health of {country}\n')
+        call_command('load_country_data_source_descriptions', '--country-file', path, stdout=StringIO())
+
+        country = Country.objects.get(id=self.country.id)
+        self.assertEqual(
+            (country.data_source_description, country.health_data_source_description),
+            ('Schools of Argentina', 'Health of Argentina'),
+        )
+        self.assertEqual(country.modified, self.old)
+
+        self._run_nightly_tasks()
+
+        self.assertEqual(self._touched_by_nightly_tasks(), (False, False))
