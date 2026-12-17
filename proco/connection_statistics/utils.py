@@ -30,10 +30,23 @@ from proco.schools.models import School
 from proco.utils import dates as date_utilities
 
 
-def aggregate_real_time_data_to_school_daily_status(country, date):
+def aggregate_real_time_data_to_school_daily_status(country, date, school_ids=None):
+    """
+    aggregate_real_time_data_to_school_daily_status
+        Method to aggregate the real time measurements of a day into one SchoolDailyStatus row per school and source
+
+    :param country: Country instance
+    :param date: Date of the measurements, as UTC day
+    :param school_ids: Optional list of School IDs to aggregate. All schools with data on that day when not given
+    :return: None
+    """
     schools = RealTimeConnectivity.objects.all().filter(
         created__date=date, school__country=country, school__deleted__isnull=True,
-    ).order_by('school').values_list('school', flat=True).order_by('school_id').distinct('school_id')
+    )
+    if school_ids is not None:
+        schools = schools.filter(school_id__in=school_ids)
+
+    schools = schools.order_by('school').values_list('school', flat=True).order_by('school_id').distinct('school_id')
 
     for school in schools:
         aggregate_by_source = RealTimeConnectivity.objects.filter(
@@ -126,18 +139,31 @@ def aggregate_school_daily_to_country_daily(country, date) -> bool:
     return updated
 
 
-def aggregate_school_daily_status_to_school_weekly_status(country, date) -> bool:
+def aggregate_school_daily_status_to_school_weekly_status(country, date, school_ids=None) -> bool:
+    """
+    aggregate_school_daily_status_to_school_weekly_status
+        Method to aggregate the SchoolDailyStatus rows of the week of the given date into SchoolWeeklyStatus
+
+    :param country: Country instance
+    :param date: Any date of the week to aggregate
+    :param school_ids: Optional list of School IDs to aggregate. All schools with data in that week when not given
+    :return: True if at least one school had data in the week
+    """
     monday_date = date - timedelta(days=date.weekday())
     sunday_date = monday_date + timedelta(days=6)
 
     monday_week_no = date_utilities.get_week_from_date(monday_date)
     monday_year = date_utilities.get_year_from_date(monday_date)
 
-    school_ids = SchoolDailyStatus.objects.all().filter(
+    schools_qs = SchoolDailyStatus.objects.all().filter(
         date__range=[monday_date, sunday_date],
         school__country=country,
         school__deleted__isnull=True
-    ).values_list('school', flat=True).order_by('school_id').distinct('school_id')
+    )
+    if school_ids is not None:
+        schools_qs = schools_qs.filter(school_id__in=school_ids)
+
+    school_ids = schools_qs.values_list('school', flat=True).order_by('school_id').distinct('school_id')
 
     updated = False
 
