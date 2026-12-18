@@ -275,6 +275,84 @@ class UtilsUtilitiesTestCase(TestAPIViewSetMixin, TestCase):
 
         self.assertEqual(type(sources_utilities.parse_row(df.iloc[0])), dict)
 
+    def test_parse_row_localizes_naive_timestamps_as_utc(self):
+        naive = pd.Timestamp('2026-01-01 10:00:00')
+        df = pd.DataFrame.from_dict({
+            'school_id_giga': ['abc'],
+            'timestamp': [naive],
+            'school_location_ingestion_timestamp': [naive],
+            'connectivity_RT_ingestion_timestamp': [naive],
+            'connectivity_govt_ingestion_timestamp': [naive],
+        })
+
+        row = sources_utilities.parse_row(df.iloc[0])
+
+        expected = pd.Timestamp('2026-01-01 10:00:00', tz='UTC')
+        for col in [
+            'timestamp',
+            'school_location_ingestion_timestamp',
+            'connectivity_RT_ingestion_timestamp',
+            'connectivity_govt_ingestion_timestamp',
+        ]:
+            self.assertEqual(row[col], expected)
+            self.assertEqual(str(row[col].tzinfo), 'UTC')
+
+    def test_parse_row_keeps_aware_utc_timestamps(self):
+        aware = pd.Timestamp('2026-01-01 10:00:00', tz='UTC')
+        df = pd.DataFrame.from_dict({
+            'school_id_giga': ['abc'],
+            'timestamp': [aware],
+            'school_location_ingestion_timestamp': [aware],
+        })
+
+        row = sources_utilities.parse_row(df.iloc[0])
+
+        self.assertEqual(row['timestamp'], aware)
+        self.assertEqual(str(row['timestamp'].tzinfo), 'UTC')
+        self.assertEqual(row['school_location_ingestion_timestamp'], aware)
+
+    def test_parse_row_converts_aware_non_utc_timestamps_to_utc(self):
+        df = pd.DataFrame.from_dict({
+            'school_id_giga': ['abc'],
+            'timestamp': [pd.Timestamp('2026-01-01 22:30:00-03:00')],
+        })
+
+        row = sources_utilities.parse_row(df.iloc[0])
+
+        self.assertEqual(row['timestamp'], pd.Timestamp('2026-01-02 01:30:00', tz='UTC'))
+        self.assertEqual(str(row['timestamp'].tzinfo), 'UTC')
+        self.assertEqual(row['timestamp'].date().isoformat(), '2026-01-02')
+
+    def test_parse_row_leaves_missing_timestamps_as_none(self):
+        df = pd.DataFrame.from_dict({
+            'school_id_giga': ['abc', 'def', 'ghi'],
+            'timestamp': [pd.Timestamp('2026-01-01 10:00:00'), pd.NaT, pd.NaT],
+            'school_location_ingestion_timestamp': [None, None, None],
+            'connectivity_RT_ingestion_timestamp': [
+                pd.Timestamp('2026-01-01 10:00:00', tz='UTC'), pd.NaT, pd.NaT,
+            ],
+        })
+
+        row = sources_utilities.parse_row(df.iloc[1])
+
+        self.assertIsNone(row['timestamp'])
+        self.assertIsNone(row['school_location_ingestion_timestamp'])
+        self.assertIsNone(row['connectivity_RT_ingestion_timestamp'])
+        self.assertNotIn('connectivity_govt_ingestion_timestamp', row)
+
+    def test_parse_row_safe_converts_aware_non_utc_timestamps_to_utc(self):
+        df = pd.DataFrame.from_dict({
+            'school_id_giga': ['abc'],
+            'timestamp': [pd.Timestamp('2026-01-01 10:00:00')],
+            'school_location_ingestion_timestamp': [pd.Timestamp('2026-01-01 22:30:00-03:00')],
+        })
+
+        row = sources_utilities.parse_row_safe(df.iloc[0])
+
+        self.assertEqual(row['timestamp'], pd.Timestamp('2026-01-01 10:00:00', tz='UTC'))
+        self.assertEqual(row['school_location_ingestion_timestamp'], pd.Timestamp('2026-01-02 01:30:00', tz='UTC'))
+        self.assertEqual(str(row['school_location_ingestion_timestamp'].tzinfo), 'UTC')
+
     def test_get_request_headers(self):
         request_configs = {
             'url': '/code/measurements/v2',
