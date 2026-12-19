@@ -1,4 +1,5 @@
 from django.core.exceptions import ValidationError
+from django.db.models import Max
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import status
 from rest_framework import status as rest_status
@@ -15,6 +16,7 @@ from proco.data_sources import serializers
 from proco.data_sources import tasks as sources_tasks
 from proco.data_sources.models import SchoolMasterData, QoSData, DailyCheckAppMeasurementData
 from proco.locations.models import Country
+from proco.utils import dates as date_utilities
 from proco.utils.filters import NullsAlwaysLastOrderingFilter
 
 # Shared by the School Master list and country publish, so that "Publish all" matches the filtered list
@@ -74,8 +76,17 @@ class QoSLoaderViewSet(APIView):
         countries_ids = QoSData.objects.all().values_list('country_id', flat=True).order_by('country_id').distinct(
             'country_id')
 
+        countries_timezones = dict(Country.objects.filter(id__in=list(countries_ids)).values_list('id', 'timezone'))
         for country_id in countries_ids:
-            sources_tasks.finalize_previous_day_data(None, country_id, date)
+            country_timezone = countries_timezones.get(country_id)
+            country_date = date
+            if not date_utilities.is_utc_timezone(country_timezone):
+                # Local day of the country's latest QoS measurement
+                latest_timestamp = QoSData.objects.filter(country_id=country_id).aggregate(
+                    latest=Max('timestamp'))['latest']
+                if latest_timestamp:
+                    country_date = date_utilities.get_local_date(latest_timestamp, country_timezone)
+            sources_tasks.finalize_previous_day_data(None, country_id, country_date)
 
         return Response(data={'success': True})
 
@@ -93,11 +104,12 @@ class DailyCheckAppLoaderViewSet(APIView):
                 'country_code', flat=True).order_by(
                 'country_code').distinct(
                 'country_code')),
-        ).values_list('id', flat=True)
+        ).values_list('id', 'timezone')
 
-        today_date = core_utilities.get_current_datetime_object().date()
-        for country_id in countries_ids:
-            sources_tasks.finalize_previous_day_data(None, country_id, today_date)
+        current_datetime = core_utilities.get_current_datetime_object()
+        for country_id, country_timezone in countries_ids:
+            local_today = date_utilities.get_local_today(country_timezone, now=current_datetime)
+            sources_tasks.finalize_previous_day_data(None, country_id, local_today)
         return Response(data={'success': True})
 
 

@@ -132,6 +132,7 @@ class CountryUpdateRetrieveSerializer(serializers.ModelSerializer):
     class Meta:
         model = Country
         exclude=('geometry',)
+        read_only_fields = ('timezone',)
 
     def validate_name(self, name):
         country_qs = Country.objects.annotate(name_lower=Lower('name')).filter(name_lower=str(name).lower())

@@ -36,12 +36,13 @@ def aggregate_real_time_data_to_school_daily_status(country, date, school_ids=No
         Method to aggregate the real time measurements of a day into one SchoolDailyStatus row per school and source
 
     :param country: Country instance
-    :param date: Date of the measurements, as UTC day
+    :param date: Date of the measurements, as local day of the country (Country.timezone, UTC by default)
     :param school_ids: Optional list of School IDs to aggregate. All schools with data on that day when not given
     :return: None
     """
+    day_start, day_end = date_utilities.get_utc_range_for_local_date(date, country.timezone)
     schools = RealTimeConnectivity.objects.all().filter(
-        created__date=date, school__country=country, school__deleted__isnull=True,
+        created__gte=day_start, created__lt=day_end, school__country=country, school__deleted__isnull=True,
     )
     if school_ids is not None:
         schools = schools.filter(school_id__in=school_ids)
@@ -50,7 +51,7 @@ def aggregate_real_time_data_to_school_daily_status(country, date, school_ids=No
 
     for school in schools:
         aggregate_by_source = RealTimeConnectivity.objects.filter(
-            created__date=date, school=school,
+            created__gte=day_start, created__lt=day_end, school=school,
         ).values('live_data_source').annotate(
             connectivity_speed_avg=Avg('connectivity_speed'),
             connectivity_latency_avg=Avg('connectivity_latency'),
@@ -425,19 +426,19 @@ def update_country_weekly_status(country: Country, date):
             # If it is latest, then only set in Country.last_weekly_status field.
             # Otherwise, keep the existing last_weekly_status_id as it is.
             country.last_weekly_status = country_status
-            country.save()
+            country.save(update_fields=('last_weekly_status', 'modified'))
 
             country.last_weekly_status.integration_status = last_weekly_status_country.integration_status
             country.last_weekly_status.save(update_fields=('integration_status',))
         elif not last_weekly_status_country:
             # If current CountryWeekly is the only record for this country, set it as last_weekly_status_id
             country.last_weekly_status = country_status
-            country.save()
+            country.save(update_fields=('last_weekly_status', 'modified'))
     elif not country.last_weekly_status:
         # If CountryWeekly record not created newly abd last_weekly_status_id is null, then set it to latest available
         # record
         country.last_weekly_status = last_weekly_status_country
-        country.save()
+        country.save(update_fields=('last_weekly_status', 'modified'))
 
     # calculate pie charts. first we need to understand which case is applicable for country
     latest_statuses = SchoolWeeklyStatus.objects.all_records().filter(
