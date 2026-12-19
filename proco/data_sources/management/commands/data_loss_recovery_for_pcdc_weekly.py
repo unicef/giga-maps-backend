@@ -18,6 +18,7 @@ from proco.connection_statistics.utils import (
 )
 from proco.core.utils import get_current_datetime_object
 from proco.data_sources.models import DailyCheckAppMeasurementData
+from proco.data_sources.utils import get_local_days_to_aggregate
 from proco.data_sources.utils import load_daily_check_app_data_source_response_to_model
 from proco.locations.models import Country
 from proco.schools.models import School
@@ -319,13 +320,19 @@ class Command(BaseCommand):
                 logger.info('Finalizing the records for Country ID: {0}'.format(country_id))
                 country = Country.objects.get(id=country_id)
 
-                for aggregate_data_date in date_list:
+                # Re-pulling the UTC days changes every local day that overlaps them, maybe in a neighbour week
+                local_days = get_local_days_to_aggregate(date_list, country.timezone)
+                for aggregate_data_date in local_days:
                     aggregate_real_time_data_to_school_daily_status(country, aggregate_data_date)
                     aggregate_school_daily_to_country_daily(country, aggregate_data_date)
 
-                weekly_data_available = aggregate_school_daily_status_to_school_weekly_status(country, end_date)
-                if weekly_data_available:
-                    update_country_weekly_status(country, end_date)
+                week_dates = {}
+                for local_day in local_days:
+                    week_dates.setdefault(local_day.isocalendar()[:2], local_day)
+                for week_date in week_dates.values():
+                    weekly_data_available = aggregate_school_daily_status_to_school_weekly_status(country, week_date)
+                    if weekly_data_available:
+                        update_country_weekly_status(country, week_date)
 
             impacted_country_ids.extend(countries_ids)
             logger.info('Finalized records successfully to actual proco tables.\n\n')

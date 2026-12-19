@@ -45,6 +45,7 @@ from proco.entities.models import EntityType, Entity
 from proco.locations.models import Country, CountryAdminMetadata
 from proco.schools.models import School
 from proco.taskapp import app
+from proco.utils import dates as date_utilities
 from proco.utils.dates import format_date
 from proco.utils.slack_notification_service import SlackNotificationService
 from proco.utils.slack_notification_utils import (
@@ -1070,6 +1071,8 @@ def update_static_data(*args, country_iso3_format=None):
 @app.task(soft_time_limit=60 * 60, time_limit=60 * 60)
 def finalize_previous_day_data(_prev_result, country_id, date, *args):
     country = Country.objects.get(id=country_id)
+    started_at = timezone.now()
+    logger.info('Finalizing live data: country %s (%s), local day %s', country.id, country.timezone, date)
 
     aggregate_real_time_data_to_school_daily_status(country, date)
     aggregate_school_daily_to_country_daily(country, date)
@@ -1079,6 +1082,9 @@ def finalize_previous_day_data(_prev_result, country_id, date, *args):
         update_country_weekly_status(country, date)
 
     country.invalidate_country_related_cache()
+    logger.info('Finalized live data: country %s, local day %s, in %.0f s',
+                country.id, date, (timezone.now() - started_at).total_seconds())
+
 
 @app.task(soft_time_limit=60 * 60, time_limit=60 * 60)
 def finalize_previous_day_entity_data(_prev_result, country_id, date, entity_type_code, *args):
@@ -1114,36 +1120,31 @@ def update_live_data(*args, today=True):
 
     if task_instance:
         logger.debug('Not found running job: {}'.format(task_key))
-        countries_ids = Country.objects.values_list('id', flat=True)
+        current_datetime = core_utilities.get_current_datetime_object()
+        countries = list(Country.objects.values_list('id', 'timezone'))
 
-        if today:
-            today_date = core_utilities.get_current_datetime_object().date()
-            chain(
-                load_data_from_daily_check_app_api.s(),
-                load_data_from_qos_apis.s(),
-                chord(
-                    group([
-                        finalize_previous_day_data.s(country_id, today_date)
-                        for country_id in countries_ids
-                    ]),
-                    finalize_task.si(),
-                ),
-            ).delay()
+        # Days are local days of each country. The final run (today=False) closes today-2 for countries with a
+        # timezone and also today-3 when yesterday's final run never started.
+        close_missed_day = not today and source_utilities.is_previous_final_live_data_run_missed(current_datetime)
 
-        else:
-            yesterday_date = core_utilities.get_current_datetime_object().date() - timedelta(days=1)
-            chain(
-                load_data_from_daily_check_app_api.s(),
-                load_data_from_qos_apis.s(),
-                chord(
-                    group([
-                        finalize_previous_day_data.s(country_id, yesterday_date)
-                        for country_id in countries_ids
-                    ]),
-                    finalize_task.si(),
-                ),
+        finalize_tasks = []
+        for country_id, country_timezone in countries:
+            aggr_date = source_utilities.get_live_data_finalize_date(country_timezone, today, current_datetime)
+            finalize_tasks.append(finalize_previous_day_data.s(country_id, aggr_date))
+            if close_missed_day and not date_utilities.is_utc_timezone(country_timezone):
+                finalize_tasks.append(finalize_previous_day_data.s(country_id, aggr_date - timedelta(days=1)))
 
-            ).delay()
+        if close_missed_day:
+            logger.warning('Previous final live data run is missing, closing the missed day too')
+
+        chain(
+            load_data_from_daily_check_app_api.s(),
+            load_data_from_qos_apis.s(),
+            chord(
+                group(finalize_tasks),
+                finalize_task.si(),
+            ),
+        ).delay()
 
         background_task_utilities.task_on_complete(task_instance)
     else:
@@ -1167,17 +1168,22 @@ def update_qos_data(*args, today=True):
         logger.debug('Not found running job: {}'.format(task_key))
         countries_ids = list(QoSData.objects.all().order_by('country_id').values_list(
             'country_id', flat=True).distinct('country_id'))
+        countries_timezones = dict(Country.objects.filter(id__in=countries_ids).values_list('id', 'timezone'))
 
-        if today:
-            aggr_date = core_utilities.get_current_datetime_object().date()
-        else:
-            aggr_date = core_utilities.get_current_datetime_object().date() - timedelta(days=1)
+        # Local day of each country: today, or yesterday (provisional for countries with a timezone)
+        local_today_delta = timedelta(days=0 if today else 1)
+        current_datetime = core_utilities.get_current_datetime_object()
 
         chain(
             load_data_from_qos_apis.s(),
             chord(
                 group([
-                    finalize_previous_day_data.s(country_id, aggr_date)
+                    finalize_previous_day_data.s(
+                        country_id,
+                        date_utilities.get_local_today(
+                            countries_timezones.get(country_id), now=current_datetime,
+                        ) - local_today_delta,
+                    )
                     for country_id in countries_ids
                 ]),
                 finalize_task.si(),

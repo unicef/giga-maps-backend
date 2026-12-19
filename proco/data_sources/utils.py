@@ -18,8 +18,8 @@ from delta_sharing.protocol import Schema, Share
 from delta_sharing.reader import DeltaSharingReader
 from django.conf import settings
 from django.core.cache import cache
-from django.db.models import Avg, Max, Q
-from django.db.models.functions import Lower, TruncDate
+from django.db.models import Avg, DateField, DateTimeField, F, Func, Max, Q
+from django.db.models.functions import Cast, Lower, TruncDate
 from rest_framework import status
 
 from proco.accounts.models import APIKey
@@ -34,6 +34,7 @@ from proco.data_sources.config import app_config as sources_config
 from proco.entities.models import Entity, EntityType
 from proco.locations.models import Country
 from proco.schools.models import School
+from proco.utils import dates as date_utilities
 from proco.utils.dates import format_date
 from proco.utils.urls import add_url_params
 
@@ -951,8 +952,10 @@ def get_late_live_data_school_dates(current_datetime=None, lookback_hours=None):
     """
     get_late_live_data_school_dates
         Method to find the schools and days that received live measurements after the day was already aggregated.
-        A measurement is late when it was pulled within the lookback window and its UTC day is older than
-        yesterday: yesterday is aggregated by the 00:30 and 04:00 runs, and today by the intraday runs.
+        Days are local days of the school's country (Country.timezone, UTC by default).
+        A measurement is late when it was pulled within the lookback window and its day is already final:
+        - UTC countries: older than yesterday, as yesterday is aggregated by the 00:30 and 04:00 runs.
+        - Countries with a timezone: older than today-2, as the 00:30 run closes today-2 itself.
         Days older than late_live_data_max_age_days are skipped, as RealTimeConnectivity no longer has
         all their measurements and a re-aggregation would keep only the late ones.
 
@@ -966,20 +969,32 @@ def get_late_live_data_school_dates(current_datetime=None, lookback_hours=None):
         lookback_hours = sources_config.late_live_data_lookback_hours
 
     pulled_after = current_datetime - timedelta(hours=lookback_hours)
-    newest_date = current_datetime.date() - timedelta(days=2)
-    oldest_date = current_datetime.date() - timedelta(days=sources_config.late_live_data_max_age_days)
+    utc_today = current_datetime.date()
+    newest_date = utc_today - timedelta(days=2)
+    oldest_date = utc_today - timedelta(days=sources_config.late_live_data_max_age_days)
+
+    country_timezones = dict(Country.objects.all().values_list('id', 'timezone'))
+
+    def get_newest_date(country_id):
+        if date_utilities.is_utc_timezone(country_timezones.get(country_id)):
+            return newest_date
+        return utc_today - timedelta(days=3)
 
     school_dates = {}
 
     def add_school_date(country_id, school_id, date):
-        school_dates.setdefault((country_id, date), set()).add(school_id)
+        if oldest_date <= date <= get_newest_date(country_id):
+            school_dates.setdefault((country_id, date), set()).add(school_id)
 
     # QoS: QoSData keeps the measurements pulled since the last clean_old_live_data run (05:10)
     qos_rows = sources_models.QoSData.objects.filter(
         pulled_at__gt=pulled_after,
         school__isnull=False,
     ).annotate(
-        day=TruncDate('timestamp'),
+        day=Cast(
+            Func(F('school__country__timezone'), F('timestamp'), function='timezone', output_field=DateTimeField()),
+            output_field=DateField(),
+        ),
     ).filter(
         day__range=[oldest_date, newest_date],
     ).order_by().values_list('school__country_id', 'school_id', 'day').distinct()
@@ -987,30 +1002,36 @@ def get_late_live_data_school_dates(current_datetime=None, lookback_hours=None):
     for country_id, school_id, date in qos_rows:
         add_school_date(country_id, school_id, date)
 
-    # Daily Check App and MLab: same school matching as sync_dailycheckapp_realtime_data
+    # Daily Check App and MLab: same school matching as sync_dailycheckapp_realtime_data.
+    # The country is known only after the match, so the UTC day prefilter is one day wider on each side
+    # and the local day is computed from the timestamp afterwards.
     meter_rows = sources_models.DailyCheckAppMeasurementData.objects.filter(
         pulled_at__gt=pulled_after,
     ).annotate(
         day=TruncDate('timestamp'),
     ).filter(
-        day__range=[oldest_date, newest_date],
-    ).order_by().values_list('country_code', 'source', 'giga_id_school', 'school_id', 'day').distinct()
+        day__range=[oldest_date - timedelta(days=1), newest_date + timedelta(days=1)],
+    ).order_by().values_list('country_code', 'source', 'giga_id_school', 'school_id', 'timestamp').distinct()
 
     giga_ids = defaultdict(set)
     external_ids = defaultdict(set)
-    for country_code, source, giga_id_school, external_id, date in meter_rows:
+    for country_code, source, giga_id_school, external_id, timestamp in meter_rows:
         if str(source).lower() == 'dailycheckapp':
             if giga_id_school:
-                giga_ids[giga_id_school].add(date)
+                giga_ids[giga_id_school].add(timestamp)
         elif external_id:
-            external_ids[(country_code, external_id)].add(date)
+            external_ids[(country_code, external_id)].add(timestamp)
+
+    def add_school_timestamps(country_id, school_id, timestamps):
+        tz_name = country_timezones.get(country_id)
+        for date in {date_utilities.get_local_date(timestamp, tz_name) for timestamp in timestamps}:
+            add_school_date(country_id, school_id, date)
 
     if giga_ids:
         for school_id, country_id, giga_id_school in School.objects.filter(
             giga_id_school__in=list(giga_ids.keys()),
         ).values_list('id', 'country_id', 'giga_id_school'):
-            for date in giga_ids[giga_id_school]:
-                add_school_date(country_id, school_id, date)
+            add_school_timestamps(country_id, school_id, giga_ids[giga_id_school])
 
     for country_code in {key[0] for key in external_ids}:
         country_external_ids = {key[1] for key in external_ids if key[0] == country_code}
@@ -1021,10 +1042,87 @@ def get_late_live_data_school_dates(current_datetime=None, lookback_hours=None):
                 schools_qs = schools_qs.filter(country=country)
 
         for school_id, country_id, external_id in schools_qs.values_list('id', 'country_id', 'external_id'):
-            for date in external_ids[(country_code, external_id)]:
-                add_school_date(country_id, school_id, date)
+            add_school_timestamps(country_id, school_id, external_ids[(country_code, external_id)])
 
     return school_dates
+
+
+def get_local_days_to_aggregate(utc_dates, country_timezone, current_datetime=None):
+    """
+    get_local_days_to_aggregate
+        Local days of a country to aggregate after its measurements of some UTC days were pulled again
+        (data loss recovery commands). Re-pulling UTC day X changes the local days that overlap it, so with a
+        timezone those include a neighbour day. An edge day that starts before the RealTimeConnectivity
+        retention (30 days) is skipped with a warning: a re-aggregation would keep only part of its measurements.
+        For UTC countries it is the same list of days.
+
+    :param utc_dates: UTC days that were pulled again
+    :param country_timezone: Country.timezone
+    :param current_datetime: DateTime instance, now by default
+    :return: sorted list of local days
+    """
+    utc_days = sorted({
+        utc_date.date() if isinstance(utc_date, dt_class) else utc_date
+        for utc_date in utc_dates
+    })
+    if date_utilities.is_utc_timezone(country_timezone):
+        return utc_days
+
+    if not current_datetime:
+        current_datetime = core_utilities.get_current_datetime_object()
+    retention_start = current_datetime - timedelta(days=30)
+
+    local_days = []
+    for local_day in date_utilities.get_local_dates_for_utc_dates(utc_days, country_timezone):
+        day_start, _day_end = date_utilities.get_utc_range_for_local_date(local_day, country_timezone)
+        if day_start < retention_start and day_start.date() not in utc_days:
+            logger.warning('Skipping local day %s (%s): part of it is older than the live data retention',
+                           local_day, country_timezone)
+            continue
+        local_days.append(local_day)
+    return local_days
+
+
+def get_live_data_finalize_date(country_timezone, today, current_datetime=None):
+    """
+    get_live_data_finalize_date
+        Day that a live data run aggregates for a country, as local day of the country.
+        Intraday runs (today=True) aggregate today in the country's local calendar, provisionally.
+        The 00:30 run (today=False) closes yesterday for UTC countries, as today, and today-2 for countries
+        with a timezone, so that their day is final once, two days later.
+
+    :param country_timezone: Country.timezone
+    :param today: Same flag as update_live_data
+    :param current_datetime: DateTime instance, now by default
+    :return: date
+    """
+    if not current_datetime:
+        current_datetime = core_utilities.get_current_datetime_object()
+
+    if today:
+        return date_utilities.get_local_today(country_timezone, now=current_datetime)
+    if date_utilities.is_utc_timezone(country_timezone):
+        return current_datetime.date() - timedelta(days=1)
+    return current_datetime.date() - timedelta(days=2)
+
+
+def is_previous_final_live_data_run_missed(current_datetime=None):
+    """
+    is_previous_final_live_data_run_missed
+        True when yesterday's final run (update_live_data with today=False) never started, as it happens when
+        Celery beat stops for hours. Any hour counts, as redbeat can start a missed run late.
+        Then the next final run also closes the day that run should have closed.
+    """
+    from proco.background.models import BackgroundTask
+
+    if not current_datetime:
+        current_datetime = core_utilities.get_current_datetime_object()
+
+    yesterday = current_datetime - timedelta(days=1)
+    return not BackgroundTask.objects.filter(
+        name__startswith='update_live_data_status_{0}_'.format(format_date(yesterday, frmt='%d%m%Y')),
+        name__endswith='_False',
+    ).exists()
 
 
 def sync_qos_realtime_data(country_id):
