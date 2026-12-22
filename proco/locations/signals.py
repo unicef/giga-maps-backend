@@ -19,4 +19,5 @@ def set_date_of_join(instance, created=False, **kwargs):
 
         if not country_last_status or country_last_status.date < instance.date:
             country.last_weekly_status = instance
-            country.save()
+            # Only this field: the country object can be an old copy (e.g. loaded at the start of a finalize task)
+            country.save(update_fields=('last_weekly_status', 'modified'))

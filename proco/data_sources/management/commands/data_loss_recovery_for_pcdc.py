@@ -13,6 +13,7 @@ from proco.connection_statistics.models import RealTimeConnectivity
 from proco.core.utils import get_current_datetime_object
 from proco.data_sources.models import DailyCheckAppMeasurementData
 from proco.data_sources.tasks import finalize_previous_day_data
+from proco.data_sources.utils import get_local_days_to_aggregate
 from proco.data_sources.utils import load_daily_check_app_data_source_response_to_model
 from proco.locations.models import Country
 from proco.schools.models import School
@@ -263,9 +264,12 @@ class Command(BaseCommand):
 
             logger.info('Weekly record details. \tWeek No: {0}\tYear: {1}'.format(monday_week_no, monday_year))
 
+            countries_timezones = dict(Country.objects.filter(id__in=list(countries_ids)).values_list('id', 'timezone'))
             for country_id in countries_ids:
-                logger.info('Finalizing the records for Country ID: {0}'.format(country_id))
-                finalize_previous_day_data(None, country_id, pull_data_date)
+                # Re-pulling the UTC day changes every local day that overlaps it
+                for local_day in get_local_days_to_aggregate([pull_data_date], countries_timezones.get(country_id)):
+                    logger.info('Finalizing the records for Country ID: %s, local day: %s', country_id, local_day)
+                    finalize_previous_day_data(None, country_id, local_day)
 
             logger.info('Finalized records successfully to actual proco tables.\n\n')
 

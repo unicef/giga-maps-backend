@@ -477,8 +477,11 @@ class Command(BaseCommand):
                     monday_year = date_utilities.get_year_from_date(monday_date)
                     logger.info('Weekly record details. \tWeek No: {0}\tYear: {1}'.format(monday_week_no, monday_year))
 
-                    logger.info('\n\nFinalizing the records for country ID: {0}'.format(country.id))
-                    finalize_previous_day_data(None, country.id, pull_data_date)
+                    # Re-syncing the UTC day changes every local day that overlaps it
+                    for local_day in sources_utilities.get_local_days_to_aggregate([pull_data_date], country.timezone):
+                        logger.info('\n\nFinalizing the records for country ID: %s, local day: %s',
+                                    country.id, local_day)
+                        finalize_previous_day_data(None, country.id, local_day)
                     logger.info('Finalized records successfully to actual proco tables.\n\n')
             else:
                 logger.error('Please pass required parameters as:'

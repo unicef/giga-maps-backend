@@ -1,7 +1,9 @@
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
 from django.conf import settings
 from django.utils import dateparse, timezone
+
+import pytz
 
 
 def get_current_year():
@@ -197,3 +199,59 @@ def format_datetime(value, frmt=settings.DATETIME_FORMAT, default=None):
         pass
     return default
 
+
+def is_utc_timezone(tz_name):
+    return not tz_name or tz_name == 'UTC'
+
+
+def get_utc_range_for_local_date(local_date, tz_name):
+    """
+    get_utc_range_for_local_date
+        Start (inclusive) and end (exclusive) of a local calendar day, as aware UTC datetimes.
+        Days with a daylight saving change last 23 or 25 hours.
+
+    :param local_date: date in the local calendar of the timezone
+    :param tz_name: IANA timezone name. UTC when empty
+    :return: (start, end)
+    """
+    tz = pytz.timezone(tz_name or 'UTC')
+    start = tz.localize(datetime.combine(local_date, time.min)).astimezone(pytz.utc)
+    end = tz.localize(datetime.combine(local_date + timedelta(days=1), time.min)).astimezone(pytz.utc)
+    return start, end
+
+
+def get_local_date(value, tz_name):
+    """
+    get_local_date
+        Local calendar date of an aware datetime in the given timezone.
+        A naive datetime is taken as UTC.
+    """
+    if timezone.is_naive(value):
+        value = pytz.utc.localize(value)
+    return value.astimezone(pytz.timezone(tz_name or 'UTC')).date()
+
+
+def get_local_today(tz_name, now=None):
+    """
+    get_local_today
+        Today's date in the local calendar of the timezone.
+    """
+    return get_local_date(now or timezone.now(), tz_name)
+
+
+def get_local_dates_for_utc_dates(utc_dates, tz_name):
+    """
+    get_local_dates_for_utc_dates
+        Local days whose UTC range overlaps any of the given UTC days, sorted.
+        For UTC it is the same list of days.
+    """
+    local_dates = set()
+    for utc_date in utc_dates:
+        if isinstance(utc_date, datetime):
+            utc_date = utc_date.date()
+        start = pytz.utc.localize(datetime.combine(utc_date, time.min))
+        end = start + timedelta(days=1) - timedelta(microseconds=1)
+        first_day = get_local_date(start, tz_name)
+        last_day = get_local_date(end, tz_name)
+        local_dates.update(date_range_list(first_day, last_day))
+    return sorted(local_dates)

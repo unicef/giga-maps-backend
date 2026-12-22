@@ -425,9 +425,13 @@ class Command(BaseCommand):
                     week_no_with_week_date_mapping[aggr_date_week_no] = aggr_date
 
                 logger.info('Starting finalizing the records to Daily, Weekly tables.')
-                for aggregate_daily_date in date_list:
+                # Re-syncing the UTC days changes every local day that overlaps them, maybe in a neighbour week
+                local_days = sources_utilities.get_local_days_to_aggregate(date_list, country.timezone)
+                for aggregate_daily_date in local_days:
                     aggregate_real_time_data_to_school_daily_status(country, aggregate_daily_date)
                     aggregate_school_daily_to_country_daily(country, aggregate_daily_date)
+                    week_no_with_week_date_mapping.setdefault(
+                        date_utilities.get_week_from_date(aggregate_daily_date), aggregate_daily_date)
 
                 for week_no, any_week_date in week_no_with_week_date_mapping.items():
                     year = date_utilities.get_year_from_date(any_week_date)

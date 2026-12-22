@@ -1,11 +1,13 @@
 import numpy as np
 from django.contrib.gis.db.models import MultiPolygonField
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 from django.utils.translation import ugettext as _
 from jsonfield import JSONField
 from model_utils import Choices
 from model_utils.models import TimeStampedModel
+import pytz
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.metrics import DistanceMetric
 
@@ -13,6 +15,11 @@ from proco.core.models import BaseModelMixin, CustomDateTimeField
 from proco.locations.managers import CountryManager
 from proco.locations.utils import get_random_name_image
 from proco.utils.cache import cache_manager
+
+
+def validate_timezone_name(value):
+    if value not in pytz.all_timezones_set:
+        raise ValidationError(_('Unknown timezone: {0}').format(value))
 
 
 class BBoxMixin(models.Model):
@@ -67,6 +74,15 @@ class Country(GeometryMixin, TimeStampedModel):
         max_length=32,
         choices=SCHOOL_DATA_TYPE_CHOICES,
         default=SCHOOL_DATA_TYPE_NOT_MAPPED,
+    )
+
+    # IANA name of the timezone that defines the country's local day for live data aggregation.
+    # Change it only together with the recalculation of the affected days, or the edge days keep UTC rows.
+    timezone = models.CharField(
+        max_length=64,
+        default='UTC',
+        validators=[validate_timezone_name],
+        help_text=_('IANA timezone that defines the local day of the live data. Change only with a recalculation.'),
     )
 
     last_weekly_status = models.ForeignKey(
