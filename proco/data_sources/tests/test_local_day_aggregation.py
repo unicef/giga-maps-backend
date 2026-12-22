@@ -478,6 +478,13 @@ class LocalDayRecoveryAndLoadersTestCase(TestCase):
                 [date(2026, 5, 10), date(2026, 5, 11)], FIJI, utc(2026, 6, 20))
         self.assertEqual(days, [date(2026, 5, 11)])
 
+    def test_recovery_skips_an_edge_day_when_the_retention_limit_falls_inside_a_part(self):
+        # The retention starts at 03:00 UTC on the 21st. Honduras 2026-05-20 reaches into the 21st
+        # until 06:00 UTC, so its first hours of that UTC day are already cleaned and not re-pulled.
+        with self.assertLogs('gigamaps.proco.data_sources.utils', level='WARNING'):
+            days = source_utilities.get_local_days_to_aggregate([date(2026, 5, 20)], HONDURAS, utc(2026, 6, 20, 3))
+        self.assertEqual(days, [])
+
     def patch_finalize(self, command_module):
         patches = {
             'daily': patch.object(command_module, 'aggregate_real_time_data_to_school_daily_status'),
