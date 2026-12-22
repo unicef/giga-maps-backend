@@ -1054,7 +1054,8 @@ def get_local_days_to_aggregate(utc_dates, country_timezone, current_datetime=No
         (data loss recovery commands). Re-pulling UTC day X changes the local days that overlap it, so with a
         timezone those include a neighbour day. An edge day that starts before the RealTimeConnectivity
         retention (30 days) is skipped with a warning: a re-aggregation would keep only part of its measurements.
-        For UTC countries it is the same list of days.
+        Both edges are checked: every part of the local day that falls in a UTC day not pulled again must still
+        be in RealTimeConnectivity. For UTC countries it is the same list of days.
 
     :param utc_dates: UTC days that were pulled again
     :param country_timezone: Country.timezone
@@ -1072,10 +1073,22 @@ def get_local_days_to_aggregate(utc_dates, country_timezone, current_datetime=No
         current_datetime = core_utilities.get_current_datetime_object()
     retention_start = current_datetime - timedelta(days=30)
 
+    def has_part_older_than_retention(day_start, day_end):
+        # Start of the local day and of each later UTC day it reaches
+        part_starts = [day_start]
+        utc_day = day_start.date() + timedelta(days=1)
+        while dt_class.combine(utc_day, dt_class.min.time(), tzinfo=day_start.tzinfo) < day_end:
+            part_starts.append(dt_class.combine(utc_day, dt_class.min.time(), tzinfo=day_start.tzinfo))
+            utc_day += timedelta(days=1)
+        return any(
+            part_start < retention_start and part_start.date() not in utc_days
+            for part_start in part_starts
+        )
+
     local_days = []
     for local_day in date_utilities.get_local_dates_for_utc_dates(utc_days, country_timezone):
-        day_start, _day_end = date_utilities.get_utc_range_for_local_date(local_day, country_timezone)
-        if day_start < retention_start and day_start.date() not in utc_days:
+        day_start, day_end = date_utilities.get_utc_range_for_local_date(local_day, country_timezone)
+        if has_part_older_than_retention(day_start, day_end):
             logger.warning('Skipping local day %s (%s): part of it is older than the live data retention',
                            local_day, country_timezone)
             continue

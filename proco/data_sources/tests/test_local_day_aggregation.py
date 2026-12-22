@@ -3,6 +3,7 @@ from datetime import timezone as dt_timezone
 from unittest.mock import MagicMock, patch
 
 from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 
 import pytz
@@ -16,7 +17,9 @@ from proco.data_sources import api as sources_api
 from proco.data_sources import models as sources_models
 from proco.data_sources import tasks as sources_tasks
 from proco.data_sources import utils as source_utilities
-from proco.locations.models import validate_timezone_name
+from proco.data_sources.management.commands import data_loss_recovery_for_pcdc_weekly as pcdc_weekly_command
+from proco.data_sources.management.commands import data_loss_recovery_for_qos_dates as qos_dates_command
+from proco.locations.models import Country, validate_timezone_name
 from proco.locations.serializers import CountryUpdateRetrieveSerializer
 from proco.locations.tests.factories import CountryFactory
 from proco.schools.tests.factories import SchoolFactory
@@ -400,6 +403,17 @@ class LocalDayLateDataTestCase(TestCase):
             (self.utc_country.id, date(2026, 6, 18)): {utc_school.id},
         })
 
+    def test_oldest_late_day_east_of_utc_includes_meter_rows_of_the_previous_utc_day(self):
+        school = SchoolFactory(country=self.fiji)
+        # Oldest late day is today-28 (2026-05-23). Fiji's 2026-05-23 06:00 is 2026-05-22 18:00 UTC
+        self.add_meter(school, local(FIJI, 2026, 5, 23, 6))
+        # Fiji's 2026-05-22 is older than the oldest late day
+        self.add_meter(school, local(FIJI, 2026, 5, 22, 6))
+
+        school_dates = source_utilities.get_late_live_data_school_dates(self.now)
+
+        self.assertEqual(school_dates, {(self.fiji.id, date(2026, 5, 23)): {school.id}})
+
     def test_late_day_with_timezone_is_reaggregated_in_local_day(self):
         school = SchoolFactory(country=self.honduras)
         late_day = date(2026, 6, 16)
@@ -450,6 +464,74 @@ class LocalDayRecoveryAndLoadersTestCase(TestCase):
         with self.assertLogs('gigamaps.proco.data_sources.utils', level='WARNING'):
             days = source_utilities.get_local_days_to_aggregate([date(2026, 5, 21)], HONDURAS, utc(2026, 6, 20))
         self.assertEqual(days, [date(2026, 5, 21)])
+
+    def test_recovery_skips_an_edge_day_whose_end_is_older_than_the_retention(self):
+        # Honduras 2026-05-11 runs until 06:00 UTC on the 12th, a UTC day not pulled again and already cleaned
+        with self.assertLogs('gigamaps.proco.data_sources.utils', level='WARNING'):
+            days = source_utilities.get_local_days_to_aggregate(
+                [date(2026, 5, 10), date(2026, 5, 11)], HONDURAS, utc(2026, 6, 20))
+        self.assertEqual(days, [date(2026, 5, 10)])
+
+        # Fiji 2026-05-12 runs until 12:00 UTC on the 12th, a UTC day not pulled again and already cleaned
+        with self.assertLogs('gigamaps.proco.data_sources.utils', level='WARNING'):
+            days = source_utilities.get_local_days_to_aggregate(
+                [date(2026, 5, 10), date(2026, 5, 11)], FIJI, utc(2026, 6, 20))
+        self.assertEqual(days, [date(2026, 5, 11)])
+
+    def patch_finalize(self, command_module):
+        patches = {
+            'daily': patch.object(command_module, 'aggregate_real_time_data_to_school_daily_status'),
+            'country_daily': patch.object(command_module, 'aggregate_school_daily_to_country_daily'),
+            'weekly': patch.object(
+                command_module, 'aggregate_school_daily_status_to_school_weekly_status', return_value=True),
+            'country_weekly': patch.object(command_module, 'update_country_weekly_status'),
+            'call_command': patch.object(command_module, 'call_command'),
+            'cache': patch.object(Country, 'invalidate_country_related_cache'),
+            'now': patch('proco.core.utils.get_current_datetime_object', return_value=utc(2026, 6, 20)),
+        }
+        mocks = {name: patcher.start() for name, patcher in patches.items()}
+        for patcher in patches.values():
+            self.addCleanup(patcher.stop)
+        return mocks
+
+    @staticmethod
+    def called_dates(mock):
+        return sorted(call.args[1] for call in mock.call_args_list)
+
+    def test_qos_dates_recovery_aggregates_the_neighbour_local_day_and_its_iso_week(self):
+        mocks = self.patch_finalize(qos_dates_command)
+
+        # 2026-06-14 is a Sunday: in Fiji it also touches Monday 2026-06-15, in the next ISO week
+        with patch.object(qos_dates_command, 'sync_qos_realtime_data'):
+            call_command(
+                qos_dates_command.Command(), '-country_code=FJI', '--aggregate',
+                '-start_date=14-06-2026', '-end_date=14-06-2026',
+            )
+
+        self.assertEqual(self.called_dates(mocks['daily']), [date(2026, 6, 14), date(2026, 6, 15)])
+        self.assertEqual(self.called_dates(mocks['country_daily']), [date(2026, 6, 14), date(2026, 6, 15)])
+        self.assertEqual(
+            sorted(day.isocalendar()[:2] for day in self.called_dates(mocks['weekly'])), [(2026, 24), (2026, 25)])
+        self.assertEqual(mocks['country_weekly'].call_count, 2)
+
+    def test_pcdc_weekly_recovery_aggregates_the_neighbour_local_day_and_its_iso_week(self):
+        mocks = self.patch_finalize(pcdc_weekly_command)
+        # The command takes the week number of strptime %W, not the ISO week: it starts on this Monday
+        monday = date_utilities.get_first_date_of_week(2026, 24)
+        wednesday_noon = utc(monday.year, monday.month, monday.day, 12) + timedelta(days=2)
+        RealTimeConnectivityFactory(
+            school=SchoolFactory(country=self.fiji), created=wednesday_noon, live_data_source=METER)
+
+        call_command(pcdc_weekly_command.Command(), '-start_week_no=24', '-end_week_no=24', '-year=2026')
+
+        # In Fiji, the pulled Sunday also touches the next Monday, in the next ISO week
+        next_monday = monday + timedelta(days=7)
+        self.assertEqual(self.called_dates(mocks['daily']), [monday + timedelta(days=day) for day in range(8)])
+        self.assertEqual(
+            sorted(day.isocalendar()[:2] for day in self.called_dates(mocks['weekly'])),
+            [monday.isocalendar()[:2], next_monday.isocalendar()[:2]],
+        )
+        self.assertEqual(mocks['country_weekly'].call_count, 2)
 
     def test_daily_check_app_loader_finalizes_the_local_today(self):
         for country in (self.fiji, self.utc_country):
